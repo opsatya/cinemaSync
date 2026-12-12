@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   Box,
   Container,
@@ -21,166 +21,136 @@ import {
   Dialog,
   DialogTitle,
   DialogContent,
-  DialogActions,
-  List,
-  ListItem,
-  ListItemButton,
-  ListItemText,
+  IconButton,
 } from '@mui/material';
-import { Add, Movie, Link as LinkIcon, Public, Lock } from '@mui/icons-material';
+import { Add, AddToDrive, Movie, Link as LinkIcon, Public, Lock, Close } from '@mui/icons-material';
 import { motion } from 'framer-motion';
 import { useAuth } from '../context/AuthContext';
-import { 
-  createRoom as apiCreateRoom,
-  getGoogleAuthUrl,
-  getGoogleTokensStatus,
-  fetchDriveVideos,
-  setRoomVideo,
-} from '../utils/api';
+import { createRoom as apiCreateRoom, driveConnectErrorMessage } from '../utils/api';
+import MovieBrowser from '../components/movies/MovieBrowser';
+
+const DRAFT_KEY = 'cinemasync-create-room-draft';
+const EMPTY_FORM = {
+  name: '',
+  description: '',
+  privacy: 'private',
+  allowChat: true,
+  allowReactions: true,
+  password: '',
+  movieSource: 'googleDrive',
+  movieLink: '',
+};
+
+const isHttpUrl = (value) => {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+};
 
 const CreateRoom = () => {
   const theme = useTheme();
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { backendToken } = useAuth();
-  // DEBUG: Log the backendToken value only when it changes (avoid logging on every render)
-  useEffect(() => {
-    if (backendToken) {
-      console.log('🔑 [CreateRoom] backendToken from context:', `(length=${backendToken.length})`);
-    } else {
-      console.log('🔑 [CreateRoom] backendToken from context:', backendToken);
-    }
-  }, [backendToken]);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(false);
-  const [checkingDrive, setCheckingDrive] = useState(false);
-  const [driveConnected, setDriveConnected] = useState(false);
-  const [driveVideos, setDriveVideos] = useState([]);
-  const [selectDialogOpen, setSelectDialogOpen] = useState(false);
-  const [selectedDriveVideo, setSelectedDriveVideo] = useState(null); // { id, name }
-  const [roomData, setRoomData] = useState({
-    name: '',
-    description: '',
-    privacy: 'private',
-    allowChat: true,
-    allowReactions: true,
-    password: '',
-    movieSource: 'googleDrive',
-    movieLink: '',
+  const [pickerOpen, setPickerOpen] = useState(false);
+  // Restore a draft saved before the Google Drive redirect (password is never saved).
+  const [roomData, setRoomData] = useState(() => {
+    try {
+      const draft = JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null');
+      return draft ? { ...EMPTY_FORM, ...draft.form, password: '' } : EMPTY_FORM;
+    } catch {
+      return EMPTY_FORM;
+    }
   });
+  const [selectedDriveVideo, setSelectedDriveVideo] = useState(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(DRAFT_KEY) || 'null')?.video || null;
+    } catch {
+      return null;
+    }
+  });
+
+  // Result of the Google OAuth redirect: /create-room?drive=connected|error
+  useEffect(() => {
+    const drive = searchParams.get('drive');
+    if (!drive) return;
+    if (drive === 'connected') {
+      setNotice('Google Drive connected. Now choose a video.');
+      setPickerOpen(true);
+    } else {
+      setError(driveConnectErrorMessage(searchParams.get('drive_error')));
+    }
+    setSearchParams({}, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  // Keep a draft so the form survives the Google redirect.
+  useEffect(() => {
+    const { password: _omit, ...form } = roomData;
+    sessionStorage.setItem(DRAFT_KEY, JSON.stringify({ form, video: selectedDriveVideo }));
+  }, [roomData, selectedDriveVideo]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
-    setRoomData({ ...roomData, [name]: value });
+    setRoomData((prev) => ({ ...prev, [name]: value }));
   };
 
   const handleSwitchChange = (e) => {
     const { name, checked } = e.target;
-    setRoomData({ ...roomData, [name]: checked });
+    setRoomData((prev) => ({ ...prev, [name]: checked }));
+  };
+
+  const buildMovieSource = () => {
+    if (roomData.movieSource === 'directLink') {
+      return { type: 'direct_link', value: roomData.movieLink.trim() };
+    }
+    if (roomData.movieSource === 'googleDrive' && selectedDriveVideo) {
+      return { type: 'google_drive', video_id: selectedDriveVideo.id, video_name: selectedDriveVideo.name };
+    }
+    return { type: 'none' };
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    console.log('📝 [CreateRoom] Submitting form. backendToken present?', !!backendToken);
+    setError('');
     if (!backendToken) {
-      setError("You are not authenticated. Please log in again.");
-      console.warn('🚫 [CreateRoom] Submit blocked. Missing backendToken.');
+      setError('Your session has expired. Please sign in again.');
+      return;
+    }
+    if (!roomData.name.trim()) {
+      setError('Please give your room a name.');
+      return;
+    }
+    if (roomData.movieSource === 'directLink' && !isHttpUrl(roomData.movieLink.trim())) {
+      setError('Please enter a valid video link starting with http:// or https://');
       return;
     }
 
     setLoading(true);
-    setError('');
-
     try {
-      const payload = {
-        name: roomData.name,
-        description: roomData.description,
+      const newRoom = await apiCreateRoom({
+        name: roomData.name.trim(),
+        description: roomData.description.trim(),
         is_private: roomData.privacy === 'private',
-        password: roomData.password || null,
+        password: roomData.privacy === 'private' && roomData.password ? roomData.password : null,
         enable_chat: roomData.allowChat,
         enable_reactions: roomData.allowReactions,
-        movie_source: {
-          type: roomData.movieSource,
-          value: roomData.movieLink || null,
-        },
-      };
-      console.log('📦 [CreateRoom] Payload to createRoom:', payload);
-      const newRoom = await apiCreateRoom(payload, backendToken);
-      console.log('🎉 [CreateRoom] Room created:', newRoom);
-
-      // If user selected a Drive video, set it for the room now
-      if (selectedDriveVideo) {
-        try {
-          console.log('📤 [CreateRoom] Setting selected Drive video for room:', selectedDriveVideo);
-          await setRoomVideo(newRoom.room_id, {
-            video_id: selectedDriveVideo.id,
-            video_name: selectedDriveVideo.name,
-          }, backendToken);
-        } catch (setErr) {
-          console.error('❌ [CreateRoom] Failed to set room video:', setErr);
-          // Continue navigation even if this fails; Theater page can retry
-        }
+        movie_source: buildMovieSource(),
+      }, backendToken);
+      if (roomData.password) {
+        sessionStorage.setItem(`cinemasync-room-pw-${newRoom.room_id}`, roomData.password);
       }
-
+      sessionStorage.removeItem(DRAFT_KEY);
       navigate(`/theater/${newRoom.room_id}`);
     } catch (err) {
-      console.error('❌ [CreateRoom] Failed to create room:', err);
-      setError(err.message || 'Failed to create room.');
+      setError(err.message || 'Could not create the room. Please try again.');
     } finally {
       setLoading(false);
-    }
-  };
-
-  // Check Drive connection status
-  useEffect(() => {
-    const checkStatus = async () => {
-      if (!backendToken) return;
-      try {
-        setCheckingDrive(true);
-        const connected = await getGoogleTokensStatus(backendToken);
-        setDriveConnected(connected);
-        if (connected) {
-          // Optionally prefetch videos for smoother UX
-          try {
-            const vids = await fetchDriveVideos(backendToken);
-            setDriveVideos(vids);
-          } catch (e) {
-            console.warn('[CreateRoom] Prefetch Drive videos failed:', e?.message || e);
-          }
-        }
-      } catch (e) {
-        console.warn('[CreateRoom] Drive status check failed:', e?.message || e);
-        setDriveConnected(false);
-      } finally {
-        setCheckingDrive(false);
-      }
-    };
-    checkStatus();
-  }, [backendToken]);
-
-  const handleConnectDrive = async () => {
-    try {
-      if (!backendToken) {
-        setError('Please log in to connect Google Drive.');
-        return;
-      }
-      const url = await getGoogleAuthUrl(backendToken);
-      window.open(url, '_blank', 'noopener');
-    } catch (e) {
-      setError(e.message || 'Failed to start Google authorization');
-    }
-  };
-
-  const openSelectFromDrive = async () => {
-    try {
-      if (!backendToken) {
-        setError('Please log in.');
-        return;
-      }
-      const vids = await fetchDriveVideos(backendToken);
-      setDriveVideos(vids);
-      setSelectDialogOpen(true);
-    } catch (e) {
-      setError(e.message || 'Failed to fetch Google Drive videos');
     }
   };
 
@@ -221,8 +191,13 @@ const CreateRoom = () => {
               border: '1px solid rgba(255, 255, 255, 0.1)',
             }}
           >
+            {notice && !error && (
+              <Alert severity="success" sx={{ width: '100%', mb: 2 }} onClose={() => setNotice('')}>
+                {notice}
+              </Alert>
+            )}
             {error && (
-              <Alert severity="error" sx={{ width: '100%', mb: 2 }}>
+              <Alert severity="error" sx={{ width: '100%', mb: 2 }} role="alert">
                 {error}
               </Alert>
             )}
@@ -369,11 +344,7 @@ const CreateRoom = () => {
                   >
                     <MenuItem value="googleDrive">
                       <Box sx={{ display: 'flex', alignItems: 'center' }}>
-                        <img 
-                          src="https://upload.wikimedia.org/wikipedia/commons/thumb/1/12/Google_Drive_icon_%282020%29.svg/512px-Google_Drive_icon_%282020%29.svg.png" 
-                          alt="Google Drive" 
-                          style={{ width: 24, height: 24, marginRight: 8 }}
-                        />
+                        <AddToDrive sx={{ mr: 1 }} />
                         Google Drive
                       </Box>
                     </MenuItem>
@@ -403,6 +374,8 @@ const CreateRoom = () => {
                     onChange={handleChange}
                     variant="outlined"
                     placeholder={'https://example.com/video.mp4'}
+                    helperText="A public link to an MP4/WebM file. Viewers' browsers load it directly."
+                    required
                     InputProps={{
                       sx: {
                         borderRadius: '8px',
@@ -418,31 +391,20 @@ const CreateRoom = () => {
               {roomData.movieSource === 'googleDrive' && (
                 <Grid item xs={12}>
                   <Box sx={{ display: 'flex', gap: 2, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <Button 
-                      variant="outlined"
-                      onClick={handleConnectDrive}
-                      disabled={checkingDrive}
-                    >
-                      {driveConnected ? 'Reconnect Google Drive' : 'Connect Google Drive'}
+                    <Button variant="contained" onClick={() => setPickerOpen(true)}>
+                      {selectedDriveVideo ? 'Choose a different video' : 'Choose video from Google Drive'}
                     </Button>
-                    <Button 
-                      variant="contained"
-                      onClick={openSelectFromDrive}
-                      disabled={!driveConnected}
-                    >
-                      Select Video from Drive
-                    </Button>
-                    {selectedDriveVideo && (
-                      <Chip 
-                        label={`Selected: ${selectedDriveVideo.name}`}
-                        onDelete={() => setSelectedDriveVideo(null)}
-                        color="primary"
-                      />
+                    {selectedDriveVideo ? (
+                      <Chip label={selectedDriveVideo.name} onDelete={() => setSelectedDriveVideo(null)} color="primary" />
+                    ) : (
+                      <Typography variant="body2" color="text.secondary">
+                        Optional — you can also pick the movie inside the room.
+                      </Typography>
                     )}
                   </Box>
                 </Grid>
               )}
-              
+
               {/* Create Room Button */}
               <Grid item xs={12} sx={{ mt: 2 }}>
                 <motion.div
@@ -480,32 +442,22 @@ const CreateRoom = () => {
         </Box>
       </motion.div>
     </Container>
-    {/* Drive Videos Selection Dialog */}
-    <Dialog key="drive-select" open={selectDialogOpen} onClose={() => setSelectDialogOpen(false)} fullWidth maxWidth="sm">
-      <DialogTitle>Select a video from your Google Drive</DialogTitle>
+    <Dialog open={pickerOpen} onClose={() => setPickerOpen(false)} fullWidth maxWidth="md">
+      <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        Choose a video from your Google Drive
+        <IconButton onClick={() => setPickerOpen(false)} aria-label="Close"><Close /></IconButton>
+      </DialogTitle>
       <DialogContent dividers>
-        {driveVideos?.length ? (
-          <List>
-            {driveVideos.map(v => (
-              <ListItem key={v.id} disablePadding>
-                <ListItemButton
-                  onClick={() => {
-                    setSelectedDriveVideo({ id: v.id, name: v.name });
-                    setSelectDialogOpen(false);
-                  }}
-                >
-                  <ListItemText primary={v.name} secondary={v.mimeType || ''} />
-                </ListItemButton>
-              </ListItem>
-            ))}
-          </List>
-        ) : (
-          <Typography variant="body2" color="text.secondary">No videos found in Drive.</Typography>
+        {pickerOpen && (
+          <MovieBrowser
+            returnTo="/create-room"
+            onSelectMovie={(v) => {
+              setSelectedDriveVideo({ id: v.id, name: v.name });
+              setPickerOpen(false);
+            }}
+          />
         )}
       </DialogContent>
-      <DialogActions>
-        <Button onClick={() => setSelectDialogOpen(false)}>Close</Button>
-      </DialogActions>
     </Dialog>
     </>
   );

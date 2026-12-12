@@ -1,1008 +1,398 @@
-from flask import Blueprint, jsonify, request, g
-from app.models import Room, UserToken
-from app.auth_middleware import token_required  # IMPORT THE MIDDLEWARE
-from app.drive_service import DriveService
-from app.routes import drive_service
-from app.socket_manager import socketio
-from app.utils import rate_limit
-import os
-import traceback
-import sys
+import logging
 import uuid
 from datetime import datetime
-import json
-from werkzeug.security import generate_password_hash, check_password_hash
-from google.auth.exceptions import RefreshError
 
+import jwt
+from flask import Blueprint, Response, g, jsonify, request, stream_with_context
+from google.auth.exceptions import RefreshError
+from werkzeug.security import generate_password_hash
+
+from app.auth_middleware import decode_token, encode_token, token_required
+from app.config import settings
+from app.drive_service import DriveNotConnected, DriveStreamError, drive_service, is_video_file
+from app.errors import ApiError, error_response
+from app.models import Room, public_room
+from app.socket_manager import socketio
+from app.utils import clean_text, json_body, rate_limit, validate_video_url
+
+log = logging.getLogger(__name__)
 room_bp = Blueprint('room', __name__, url_prefix='/api/rooms')
+
+STREAM_PURPOSE = 'stream'
+_SOURCE_ALIASES = {
+    'google_drive': 'google_drive', 'googledrive': 'google_drive', 'drive': 'google_drive',
+    'direct_link': 'direct_link', 'directlink': 'direct_link', 'url': 'direct_link',
+    'none': 'none', 'uploadlater': 'none', 'upload_later': 'none', '': 'none',
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _get_room_or_404(room_id):
+    room = Room.find_by_id(room_id)
+    if not room:
+        raise ApiError('Room not found. Check the room code and try again.', 404, 'room_not_found')
+    return room
+
+
+def _get_active_room(room_id):
+    room = _get_room_or_404(room_id)
+    if not room.get('is_active', True):
+        raise ApiError('This room has been closed by the host.', 410, 'room_closed')
+    return room
+
+
+def _require_host(room, action='do that'):
+    if str(room.get('host_id')) != str(g.current_user_id):
+        raise ApiError(f'Only the host can {action}.', 403, 'host_only')
+
+
+def _is_member(room, user_id):
+    uid = str(user_id)
+    return str(room.get('host_id')) == uid or any(str(p.get('user_id')) == uid for p in room.get('participants', []))
+
+
+def _drive_call(fn):
+    """Translate Drive auth problems into messages the host can act on."""
+    try:
+        return fn()
+    except DriveNotConnected:
+        raise ApiError('Connect your Google Drive first.', 409, 'drive_not_connected')
+    except RefreshError:
+        raise ApiError('Your Google Drive connection has expired. Please reconnect Google Drive.',
+                       409, 'drive_reauth_required')
+
+
+def _verify_drive_access(user_id, video_id):
+    """True if the user can currently read this Drive file and it is a video."""
+    try:
+        meta = drive_service.get_user_file(user_id, video_id)
+    except Exception:
+        return False
+    return meta is not None and is_video_file(meta.get('mimeType'), meta.get('name'))
+
+
+def _drive_source(user_id, video_id, video_name=''):
+    """Build a google_drive movie_source after confirming the host can read the file."""
+    video_id = clean_text(video_id, 'video_id', 200, required=True)
+    meta = _drive_call(lambda: drive_service.get_user_file(user_id, video_id))
+    if meta is None:
+        raise ApiError('That video is not accessible in your Google Drive. It may have been deleted or unshared.',
+                       400, 'drive_file_unavailable')
+    if not is_video_file(meta.get('mimeType'), meta.get('name')):
+        raise ApiError('That file is not a video. Please choose a video file (MP4 works best).',
+                       400, 'not_a_video')
+    return {'type': 'google_drive', 'video_id': video_id,
+            'video_name': clean_text(video_name, 'video_name', 300) or meta.get('name') or 'Google Drive video',
+            'mime_type': meta.get('mimeType')}
+
+
+def _movie_source_from_payload(raw, user_id):
+    if raw is None:
+        return {'type': 'none'}
+    if not isinstance(raw, dict):
+        raise ApiError('movie_source must be an object.', 400, 'validation_error')
+    kind = _SOURCE_ALIASES.get(str(raw.get('type') or '').strip().lower().replace('-', '_'))
+    if kind is None:
+        raise ApiError("movie_source.type must be 'google_drive', 'direct_link' or 'none'.", 400, 'validation_error')
+    if kind == 'direct_link':
+        return {'type': 'direct_link', 'value': validate_video_url(raw.get('value'))}
+    if kind == 'google_drive':
+        if not raw.get('video_id'):
+            return {'type': 'none'}  # host will pick a video inside the theater
+        return _drive_source(user_id, raw['video_id'], raw.get('video_name', ''))
+    return {'type': 'none'}
+
+
+def _broadcast(event, payload, room_id):
+    try:
+        socketio.emit(event, payload, to=room_id)
+    except Exception as e:
+        log.warning('Socket emit %s failed: %s', event, e)
+
+
+# ---------------------------------------------------------------------------
+# Rooms
+# ---------------------------------------------------------------------------
+
+def _room_summary(raw):
+    room = public_room(raw)
+    out = {k: room[k] for k in ('room_id', 'name', 'description', 'host_name', 'password_required',
+                                'max_participants', 'created_at') if k in room}
+    out['participant_count'] = len(room.get('participants') or [])
+    return out
+
 
 @room_bp.route('/', methods=['GET'])
 def get_active_rooms():
-    """Get list of active public rooms"""
     try:
-        print("🔍 GET ACTIVE ROOMS: Starting request")
-        
-        # Get pagination parameters with validation
         limit = min(max(int(request.args.get('limit', 20)), 1), 100)
         skip = max(int(request.args.get('skip', 0)), 0)
-        
-        print(f"   Pagination - limit: {limit}, skip: {skip}")
-        
-        rooms = Room.get_active_rooms(limit, skip)
-        print(f"   Found {len(rooms)} active rooms")
-        
-        # Remove sensitive data (support legacy docs that may still have 'password')
-        for room in rooms:
-            if '_id' in room:
-                del room['_id']
-            # Derive password_required from either hash or legacy plaintext
-            has_pw = bool(room.get('password_hash')) or bool(room.get('password'))
-            room['password_required'] = has_pw
-            if 'password_hash' in room:
-                del room['password_hash']
-            if 'password' in room:
-                del room['password']
-        
-        return jsonify({
-            'success': True,
-            'rooms': rooms,
-            'count': len(rooms),
-            'pagination': {
-                'limit': limit,
-                'skip': skip
-            }
-        }), 200
-        
-    except ValueError as e:
-        error_msg = f'Invalid pagination parameters: {str(e)}'
-        print(f"❌ ValueError: {error_msg}")
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 400
-        
-    except Exception as e:
-        error_msg = f'Failed to fetch rooms: {str(e)}'
-        print(f"❌ Exception: {error_msg}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
+    except ValueError:
+        raise ApiError('limit and skip must be numbers.', 400, 'validation_error')
+    # Unauthenticated listing: summary fields only (no participants, playlist or video ids).
+    rooms = [_room_summary(r) for r in Room.get_active_rooms(limit, skip)]
+    return jsonify({'success': True, 'rooms': rooms, 'count': len(rooms),
+                    'pagination': {'limit': limit, 'skip': skip}})
+
 
 @room_bp.route('/', methods=['POST'])
 @token_required
 def create_room():
-    """Create a new room with comprehensive error handling"""
-    try:
-        print("🚀 CREATE ROOM: Starting request processing")
-        debug_mode = os.getenv('FLASK_ENV') != 'production'
-        if debug_mode:
-            print(f"   Request method: {request.method}")
-            print(f"   Request URL: {request.url}")
-            print(f"   Content-Type: {request.content_type}")
-            print(f"   Request headers: [redacted in production]")
-        
-        # Check if we have user data from middleware
-        user_id = getattr(g, 'current_user_id', None)
-        user_name = getattr(g, 'current_user_name', None)
-        user_email = getattr(g, 'current_user_email', None)
-        
-        print(f"   User ID from middleware: {user_id}")
-        print(f"   User name from middleware: {user_name}")
-        print(f"   User email from middleware: {user_email}")
-        
-        if not user_id:
-            error_msg = "Authentication failed: No user ID found in token"
-            print(f"❌ Auth Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 401
-        
-        # Get request data (robust JSON parsing with fallbacks)
-        data = None
-        parse_steps = []
-        try:
-            data = request.get_json(silent=True)
-            parse_steps.append('request.get_json(silent=True)')
-        except Exception as json_error:
-            parse_steps.append(f'get_json exception: {type(json_error).__name__}: {str(json_error)}')
-            data = None
+    data = json_body()
+    # Accept the camelCase names older clients send.
+    if 'movie_source' not in data and 'movieSource' in data:
+        data['movie_source'] = {'type': data.get('movieSource'), 'value': data.get('movieLink')}
+    for camel, snake in (('isPrivate', 'is_private'), ('enableChat', 'enable_chat'), ('enableReactions', 'enable_reactions')):
+        if camel in data and snake not in data:
+            data[snake] = data[camel]
 
-        if data is None:
-            # Try parsing raw data
-            raw_body = request.get_data(cache=False, as_text=True) or ''
-            parse_steps.append(f'raw_body_length={len(raw_body)}')
-            if raw_body.strip():
-                try:
-                    data = json.loads(raw_body)
-                    parse_steps.append('json.loads(raw_body) success')
-                except json.JSONDecodeError as e:
-                    error_msg = (
-                        "Invalid JSON in request body. "
-                        f"Error at pos {e.pos}: {e.msg}. "
-                        f"Received body (truncated 200 chars): {raw_body[:200]}"
-                    )
-                    print(f"❌ JSON Error: {error_msg}")
-                    print(f"   Parse steps: {parse_steps}")
-                    return jsonify({
-                        'success': False,
-                        'message': error_msg
-                    }), 400
-            elif request.form:
-                # Accept form-encoded data as a convenience for curl/tests
-                data = request.form.to_dict(flat=True)
-                parse_steps.append('parsed request.form')
+    name = clean_text(data.get('name'), 'Room name', 80, required=True)
+    description = clean_text(data.get('description'), 'Description', 500)
+    password = data.get('password') or None
+    if password is not None:
+        password = clean_text(password, 'Password', 128) or None
+    movie_source = _movie_source_from_payload(data.get('movie_source'), g.current_user_id)
 
-        print(f"   Parse steps: {parse_steps}")
-        if 'debug_mode' in locals() and debug_mode:
-            print(f"   Request data type: {type(data)}")
-        
-        if not data:
-            error_msg = 'Request body is required and must be valid JSON'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Normalize alternate field names (camelCase -> snake_case)
-        try:
-            if 'movieSource' in data and 'movie_source' not in data:
-                # Convert movieSource + movieLink to expected structure
-                ms_type = data.get('movieSource')
-                ms_value = data.get('movieLink')
-                data['movie_source'] = {'type': ms_type, 'value': ms_value}
-            # Map other common camelCase fields
-            if 'isPrivate' in data and 'is_private' not in data:
-                data['is_private'] = data['isPrivate']
-            if 'enableChat' in data and 'enable_chat' not in data:
-                data['enable_chat'] = data['enableChat']
-            if 'enableReactions' in data and 'enable_reactions' not in data:
-                data['enable_reactions'] = data['enableReactions']
-        except Exception as norm_err:
-            print(f"⚠️ Normalization warning: {norm_err}")
+    room = Room.create_room({
+        'host_id': g.current_user_id,
+        'host_name': g.current_user_name,
+        'name': name,
+        'description': description,
+        'password': password,
+        'is_private': bool(data.get('is_private', True)),
+        'enable_chat': bool(data.get('enable_chat', True)),
+        'enable_reactions': bool(data.get('enable_reactions', True)),
+        'movie_source': movie_source,
+    })
+    log.info('Room %s created by %s', room['room_id'], g.current_user_id)
+    return jsonify({'success': True, 'room': public_room(room), 'message': 'Room created'}), 201
 
-        # Validate required fields
-        required_fields = ['name', 'movie_source']
-        missing_fields = [field for field in required_fields if not data.get(field)]
-        
-        if missing_fields:
-            error_msg = f'Missing required fields: {", ".join(missing_fields)}'
-            print(f"❌ Validation Error: {error_msg}")
-            print(f"   Available fields: {list(data.keys()) if data else 'None'}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Validate movie_source structure
-        movie_source = data.get('movie_source')
-        if not isinstance(movie_source, dict) or 'type' not in movie_source:
-            error_msg = 'movie_source must be an object with a "type" field'
-            print(f"❌ Movie Source Error: {error_msg}")
-            print(f"   Received movie_source: {movie_source}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Prepare room data
-        data['host_id'] = user_id
-        print(f"📝 Final room data to create: {data}")
-        
-        # Test database connection
-        print("🔍 Testing database connection...")
-        try:
-            collection = Room.get_collection()
-            print(f"   Database collection: {collection}")
-            print(f"   Collection name: {collection.name}")
-            
-            # Test database connectivity
-            test_count = collection.count_documents({})
-            print(f"   Current documents in collection: {test_count}")
-            
-        except Exception as db_error:
-            error_msg = f"Database connection failed: {str(db_error)}"
-            print(f"❌ Database Error: {error_msg}")
-            print(f"   Database error type: {type(db_error).__name__}")
-            traceback.print_exc()
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 500
-        
-        # Create the room
-        print("🏗️ Creating room...")
-        room = Room.create_room(data)
-        print(f"✅ Room created successfully: {room}")
-        print(f"   Room type: {type(room)}")
-        print(f"   Room keys: {list(room.keys()) if isinstance(room, dict) else 'Not a dict'}")
-        
-        # Clean up response data (remove sensitive fields)
-        if isinstance(room, dict):
-            room.pop('_id', None)
-            # Derive password_required and strip any password fields (hash or legacy)
-            room['password_required'] = bool(room.get('password_hash') or room.get('password'))
-            room.pop('password_hash', None)
-            room.pop('password', None)
-        
-        return jsonify({
-            'success': True,
-            'room': room,
-            'message': 'Room created successfully'
-        }), 201
-        
-    except ValueError as e:
-        error_msg = f"Validation error: {str(e)}"
-        print(f"❌ ValueError Details:")
-        print(f"   Error message: {error_msg}")
-        print(f"   Error type: {type(e).__name__}")
-        print(f"   Error args: {e.args}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 400
-        
-    except Exception as e:
-        error_msg = f"Server error: {str(e)}"
-        print(f"❌ Exception Details:")
-        print(f"   Error message: {error_msg}")
-        print(f"   Error type: {type(e).__name__}")
-        print(f"   Error args: {e.args}")
-        print(f"   Full traceback:")
-        traceback.print_exc()
-        
-        # Also print to stderr for better visibility
-        print(f"STDERR: {error_msg}", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        
-        return jsonify({
-            'success': False,
-            'message': error_msg,
-            'error_type': type(e).__name__,
-            'debug_info': {
-                'error_args': str(e.args),
-                'traceback': traceback.format_exc()
-            } if os.getenv('FLASK_DEBUG') == 'True' else None
-        }), 500
-
-@room_bp.route('/<string:room_id>', methods=['GET'])
-def get_room(room_id):
-    """Get room details"""
-    try:
-        print(f"🔍 GET ROOM: {room_id}")
-        
-        if not room_id or not room_id.strip():
-            error_msg = 'Room ID is required'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        room = Room.find_by_id(room_id.strip())
-        print(f"   Found room: {bool(room)}")
-        
-        if not room:
-            error_msg = 'Room not found'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 404
-        
-        # Remove sensitive data
-        if '_id' in room:
-            del room['_id']
-        # Derive from either field, then drop both
-        room['password_required'] = bool(room.get('password_hash') or room.get('password'))
-        if 'password_hash' in room:
-            del room['password_hash']
-        if 'password' in room:
-            del room['password']
-        
-        return jsonify({
-            'success': True,
-            'room': room
-        }), 200
-        
-    except Exception as e:
-        error_msg = f'Failed to get room details: {str(e)}'
-        print(f"❌ Exception: {error_msg}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
 
 @room_bp.route('/my-rooms', methods=['GET'])
 @token_required
 def get_my_rooms():
-    """Get list of rooms the current user is part of - enhanced with debugging."""
-    try:
-        user_id = g.current_user_id
-        print(f"🔍 MY-ROOMS: Starting request")
-        print(f"   User ID: {user_id} (type: {type(user_id).__name__})")
-        print(f"   User name: {getattr(g, 'current_user_name', 'N/A')}")
-        print(f"   User email: {getattr(g, 'current_user_email', 'N/A')}")
-        
-        # Test database connection
-        try:
-            collection = Room.get_collection()
-            total_rooms = collection.count_documents({})
-            print(f"   Total rooms in database: {total_rooms}")
-        except Exception as db_error:
-            print(f"❌ Database connection error: {str(db_error)}")
-            raise db_error
-        
-        rooms = Room.find_by_user_id(user_id)
-        print(f"   Found {len(rooms)} rooms for user")
-        
-        if len(rooms) == 0:
-            print("   No rooms found - checking database directly...")
-            # Direct database query for debugging
-            all_rooms = list(collection.find({}))
-            print(f"   All rooms in DB: {len(all_rooms)}")
-            for room in all_rooms[:3]:  # Show first 3 for debugging
-                print(f"     Sample room: {room.get('room_id')} - host: {room.get('host_id')}")
-        
-        # Remove sensitive data
-        for room in rooms:
-            if '_id' in room:
-                del room['_id']
-            room['password_required'] = bool(room.get('password_hash') or room.get('password'))
-            if 'password_hash' in room:
-                del room['password_hash']
-            if 'password' in room:
-                del room['password']
-        
-        return jsonify({
-            'success': True,
-            'rooms': rooms,
-            'count': len(rooms),
-            'debug_info': {
-                'user_id': user_id,
-                'user_id_type': type(user_id).__name__
-            }
-        }), 200
-        
-    except Exception as e:
-        error_msg = f'Failed to fetch user rooms: {str(e)}'
-        print(f"❌ MY-ROOMS Error: {error_msg}")
-        print(f"   Error type: {type(e).__name__}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
+    rooms = [public_room(r) for r in Room.find_by_user_id(g.current_user_id)]
+    return jsonify({'success': True, 'rooms': rooms, 'count': len(rooms)})
+
+
+@room_bp.route('/<string:room_id>', methods=['GET'])
+@token_required
+def get_room(room_id):
+    room = public_room(_get_room_or_404(room_id))
+    # Don't reveal what a password-protected room is watching until you're in.
+    if room['password_required'] and not _is_member(room, g.current_user_id):
+        room = {k: room[k] for k in ('room_id', 'name', 'host_id', 'host_name', 'is_active',
+                                      'is_private', 'password_required') if k in room}
+    return jsonify({'success': True, 'room': room})
+
 
 @room_bp.route('/<string:room_id>/join', methods=['POST'])
 @rate_limit(limit=20, per=60)
 @token_required
 def join_room(room_id):
-    """Join a room"""
+    room = _get_active_room(room_id)
+    if not _is_member(room, g.current_user_id) and not Room.check_password(room, json_body().get('password')):
+        raise ApiError('Incorrect room password.', 401, 'invalid_password')
     try:
-        print(f"🚪 JOIN ROOM: {room_id}")
-        print(f"   User: {g.current_user_id}")
-        
-        if not room_id or not room_id.strip():
-            error_msg = 'Room ID is required'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        data = request.get_json() or {}
-        room = Room.find_by_id(room_id.strip())
-        
-        if not room:
-            error_msg = 'Room not found'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 404
-        
-        if not room.get('is_active', True):
-            error_msg = 'Room is no longer active'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Verify password (support hashed and legacy plaintext)
-        payload_pw = (data.get('password') or '').strip()
-        room_pw_hash = room.get('password_hash')
-        room_pw_plain = room.get('password')  # legacy
-        if room_pw_hash:
-            if not payload_pw or not check_password_hash(room_pw_hash, payload_pw):
-                error_msg = 'Invalid password'
-                print(f"❌ Error: {error_msg}")
-                return jsonify({
-                    'success': False,
-                    'message': error_msg
-                }), 401
-        elif room_pw_plain:
-            if payload_pw != str(room_pw_plain).strip():
-                error_msg = 'Invalid password'
-                print(f"❌ Error: {error_msg}")
-                return jsonify({
-                    'success': False,
-                    'message': error_msg
-                }), 401
-        
-        try:
-            room = Room.add_participant(room_id.strip(), g.current_user_id)
-            print(f"✅ Successfully joined room")
-        except ValueError as e:
-            error_msg = str(e)
-            print(f"❌ ValueError: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Clean up response
-        if '_id' in room:
-            del room['_id']
-        if 'password_hash' in room:
-            del room['password_hash']
-        if 'password' in room:
-            del room['password']
-        
-        return jsonify({
-            'success': True,
-            'room': room,
-            'message': 'Successfully joined room'
-        }), 200
-        
-    except Exception as e:
-        error_msg = f'Failed to join room: {str(e)}'
-        print(f"❌ Exception: {error_msg}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
+        room = Room.add_participant(room['room_id'], g.current_user_id, g.current_user_name)
+    except ValueError as e:
+        raise ApiError(str(e), 409, 'room_full')
+    return jsonify({'success': True, 'room': public_room(room), 'message': 'Joined room'})
+
 
 @room_bp.route('/<string:room_id>/leave', methods=['POST'])
 @token_required
 def leave_room(room_id):
-    """Leave a room"""
-    try:
-        print(f"🚪 LEAVE ROOM: {room_id}")
-        print(f"   User: {g.current_user_id}")
-        
-        if not room_id or not room_id.strip():
-            error_msg = 'Room ID is required'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        try:
-            room = Room.remove_participant(room_id.strip(), g.current_user_id)
-            print(f"✅ Successfully left room")
-        except ValueError as e:
-            error_msg = str(e)
-            print(f"❌ ValueError: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        # Clean up response
-        if room and '_id' in room:
-            del room['_id']
-        if room and 'password_hash' in room:
-            del room['password_hash']
-        if room and 'password' in room:
-            del room['password']
-        
-        return jsonify({
-            'success': True,
-            'room': room,
-            'message': 'Successfully left room'
-        }), 200
-        
-    except Exception as e:
-        error_msg = f'Failed to leave room: {str(e)}'
-        print(f"❌ Exception: {error_msg}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
+    room = Room.remove_participant(_get_room_or_404(room_id)['room_id'], g.current_user_id)
+    return jsonify({'success': True, 'room': public_room(room), 'message': 'Left room'})
 
-@room_bp.route('/<string:room_id>/playback', methods=['POST'])
-@token_required
-def update_playback_state(room_id):
-    """Update room playback state (only host can do this)"""
-    try:
-        print(f"⏯️ UPDATE PLAYBACK: {room_id}")
-        print(f"   User: {g.current_user_id}")
-        
-        if not room_id or not room_id.strip():
-            error_msg = 'Room ID is required'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        data = request.get_json()
-        
-        if not data:
-            error_msg = 'Playback state data is required'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 400
-        
-        room = Room.find_by_id(room_id.strip())
-        
-        if not room:
-            error_msg = 'Room not found'
-            print(f"❌ Error: {error_msg}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 404
-        
-        # Normalize types for reliable comparison
-        room_host = str(room.get('host_id')) if room.get('host_id') is not None else None
-        current_user = str(g.current_user_id) if g.current_user_id is not None else None
-        if room_host != current_user:
-            error_msg = 'Only room host can control playback'
-            print(f"❌ Error: {error_msg}")
-            print(f"   Room host: {room_host}, Current user: {current_user}")
-            return jsonify({
-                'success': False,
-                'message': error_msg
-            }), 403
-        
-        playback_state = {
-            'is_playing': data.get('is_playing', False),
-            'current_time': data.get('current_time', 0),
-        }
-        
-        print(f"   Updating playback state: {playback_state}")
-        room = Room.update_playback_state(room_id.strip(), playback_state)
-        print(f"✅ Playback state updated successfully")
-        
-        # Clean up response
-        if '_id' in room:
-            del room['_id']
-        if 'password_hash' in room:
-            del room['password_hash']
-        if 'password' in room:
-            del room['password']
-        
-        return jsonify({
-            'success': True,
-            'room': room,
-            'message': 'Playback state updated'
-        }), 200
-        
-    except Exception as e:
-        error_msg = f'Failed to update playback state: {str(e)}'
-        print(f"❌ Exception: {error_msg}")
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': error_msg
-        }), 500
 
 @room_bp.route('/<string:room_id>', methods=['PATCH'])
 @token_required
 def update_room(room_id):
-    """Update room fields (host only). Supports name, description, is_private, password, enable_chat, enable_reactions."""
-    try:
-        user_id = g.current_user_id
-        if not room_id or not room_id.strip():
-            return jsonify({'success': False, 'message': 'Room ID is required'}), 400
+    room = _get_active_room(room_id)
+    _require_host(room, 'edit this room')
+    data = json_body()
+    fields = {}
+    if 'name' in data:
+        fields['name'] = clean_text(data['name'], 'Room name', 80, required=True)
+    if 'description' in data:
+        fields['description'] = clean_text(data['description'], 'Description', 500)
+    for key in ('is_private', 'enable_chat', 'enable_reactions'):
+        if key in data:
+            fields[key] = bool(data[key])
+    if 'password' in data:  # omit the key to keep the current password
+        pw = data['password']
+        pw = clean_text(pw, 'Password', 128) if pw is not None else ''
+        fields['password_hash'] = generate_password_hash(pw) if pw else None
+    if not fields:
+        raise ApiError('Nothing to update.', 400, 'validation_error')
+    updated = public_room(Room.update_fields(room['room_id'], fields))
+    _broadcast('room_updated', {'room_id': room['room_id'], 'room': {
+        k: updated.get(k) for k in ('name', 'description', 'enable_chat', 'enable_reactions', 'is_private', 'password_required')
+    }}, room['room_id'])
+    return jsonify({'success': True, 'room': updated})
 
-        room = Room.find_by_id(room_id.strip())
-        if not room:
-            return jsonify({'success': False, 'message': 'Room not found'}), 404
-
-        if str(room.get('host_id')) != str(user_id):
-            return jsonify({'success': False, 'message': 'Only room host can update room'}), 403
-
-        # Parse JSON body safely
-        data = request.get_json(silent=True)
-        if data is None:
-            raw_body = request.get_data(cache=False, as_text=True) or ''
-            if raw_body.strip():
-                try:
-                    data = json.loads(raw_body)
-                except json.JSONDecodeError as e:
-                    return jsonify({'success': False, 'message': f'Invalid JSON: {e.msg} at pos {e.pos}'}), 400
-        if not data:
-            return jsonify({'success': False, 'message': 'No update payload provided'}), 400
-
-        # Allowed fields to update
-        allowed_fields = {'name', 'description', 'is_private', 'password', 'enable_chat', 'enable_reactions'}
-        update_doc = {k: v for k, v in data.items() if k in allowed_fields}
-        
-        if not update_doc:
-            return jsonify({'success': False, 'message': 'No valid fields to update'}), 400
-
-        # Transform password to password_hash; do not store plaintext
-        set_fields = {k: v for k, v in update_doc.items() if k != 'password'}
-        if 'password' in update_doc:
-            pw = update_doc.get('password')
-            if pw is None or (isinstance(pw, str) and pw.strip() == ''):
-                set_fields['password_hash'] = None
-            else:
-                set_fields['password_hash'] = generate_password_hash(str(pw))
-
-        set_fields['updated_at'] = datetime.utcnow()
-        
-        collection = Room.get_collection()
-        result = collection.update_one(
-            {'room_id': room_id},
-            {'$set': set_fields}
-        )
-        if result.matched_count == 0:
-            return jsonify({'success': False, 'message': 'Failed to update room'}), 500
-
-        updated_room = Room.find_by_id(room_id)
-        if updated_room and '_id' in updated_room:
-            del updated_room['_id']
-        if updated_room:
-            updated_room['password_required'] = bool(updated_room.get('password_hash') or updated_room.get('password'))
-            if 'password_hash' in updated_room:
-                del updated_room['password_hash']
-            if 'password' in updated_room:
-                del updated_room['password']
-
-        return jsonify({'success': True, 'room': updated_room}), 200
-    except Exception as e:
-        print(f"❌ Error updating room: {e}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
 
 @room_bp.route('/<string:room_id>', methods=['DELETE'])
 @token_required
 def delete_room(room_id):
-    """Deactivate room (host only)."""
-    try:
-        user_id = g.current_user_id
-        if not room_id or not room_id.strip():
-            return jsonify({'success': False, 'message': 'Room ID is required'}), 400
+    room = _get_room_or_404(room_id)
+    _require_host(room, 'close this room')
+    updated = Room.deactivate_room(room['room_id'])
+    _broadcast('room_closed', {'room_id': room['room_id'], 'message': 'The host has closed this room.'}, room['room_id'])
+    return jsonify({'success': True, 'room': public_room(updated), 'message': 'Room closed'})
 
-        room = Room.find_by_id(room_id.strip())
-        if not room:
-            return jsonify({'success': False, 'message': 'Room not found'}), 404
 
-        if str(room.get('host_id')) != str(user_id):
-            return jsonify({'success': False, 'message': 'Only room host can delete room'}), 403
-
-        updated = Room.deactivate_room(room_id.strip())
-        if updated and '_id' in updated:
-            del updated['_id']
-        if updated:
-            updated['password_required'] = bool(updated.get('password_hash') or updated.get('password'))
-            if 'password_hash' in updated:
-                del updated['password_hash']
-            if 'password' in updated:
-                del updated['password']
-
-        return jsonify({'success': True, 'room': updated, 'message': 'Room deactivated'}), 200
-    except Exception as e:
-        print(f"❌ Error deleting room: {e}")
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+# ---------------------------------------------------------------------------
+# Video selection
+# ---------------------------------------------------------------------------
 
 @room_bp.route('/videos/drive', methods=['GET'])
 @token_required
 def get_user_drive_videos():
-    """Get user's Google Drive videos"""
-    try:
-        user_id = g.current_user_id
-        print(f"🎬 GET USER DRIVE VIDEOS: user_id={user_id}")
-        
-        # Get user's Google Drive tokens
-        tokens = UserToken.get_tokens(user_id, 'google')
-        print(f"   Tokens found: {bool(tokens)}")
-        
-        if not tokens:
-            print(f"   No tokens found for user {user_id}")
-            return jsonify({
-                'success': False,
-                'message': 'Google Drive not connected. Please connect your Google Drive account first.',
-                'debug': 'No tokens found in database'
-            }), 401
-            
-        if not tokens.get('access_token'):
-            print(f"   Tokens exist but no access_token: {list(tokens.keys())}")
-            return jsonify({
-                'success': False,
-                'message': 'Google Drive access token missing. Please reconnect your Google Drive account.',
-                'debug': 'Tokens found but access_token missing'
-            }), 401
-        
-        print(f"   Access token found, fetching videos...")
-        # Use DriveService to list user videos
-        drive_service = DriveService()
-        videos = drive_service.list_user_videos(user_id)
-        print(f"   Found {len(videos)} videos")
-        
-        return jsonify({
-            'success': True,
-            'videos': videos
-        }), 200
-        
-    except RefreshError as e:
-        print(f"❌ RefreshError getting user drive videos: {e}")
-        return jsonify({
-            'success': False,
-            'code': 'reauth_required',
-            'message': 'Google authorization expired or revoked. Please reconnect your Google Drive account.'
-        }), 401
-    except Exception as e:
-        print(f"❌ Error getting user drive videos: {e}")
-        print(f"   Error type: {type(e).__name__}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': str(e),
-            'debug': f'Exception: {type(e).__name__}'
-        }), 500
+    videos = _drive_call(lambda: drive_service.list_user_videos(g.current_user_id))
+    return jsonify({'success': True, 'videos': videos, 'count': len(videos)})
+
+
+def _apply_movie_source(room, movie_source):
+    updated = public_room(Room.set_movie_source(room['room_id'], movie_source))
+    _broadcast('video_changed', {'room_id': room['room_id'], 'movie_source': movie_source,
+                                 'playback_state': updated['playback_state']}, room['room_id'])
+    return updated
+
 
 @room_bp.route('/<string:room_id>/video', methods=['POST'])
 @token_required
 def set_room_video(room_id):
-    """Set video for room (only host can do this). Accepts JSON body with { video_id, video_name }."""
-    try:
-        user_id = g.current_user_id
+    room = _get_active_room(room_id)
+    _require_host(room, 'change the video')
+    data = json_body()
+    if str(data.get('type', '')).lower() in ('direct_link', 'directlink'):
+        movie_source = {'type': 'direct_link', 'value': validate_video_url(data.get('value'))}
+    else:
+        if not data.get('video_id'):
+            raise ApiError('Please choose a video.', 400, 'validation_error')
+        movie_source = _drive_source(g.current_user_id, data['video_id'], data.get('video_name', ''))
+    return jsonify({'success': True, 'room': _apply_movie_source(room, movie_source), 'message': 'Video updated'})
 
-        # Robust JSON parsing (similar to create_room)
-        data = None
-        parse_steps = []
-        try:
-            data = request.get_json(silent=True)
-            parse_steps.append('request.get_json(silent=True)')
-        except Exception as json_error:
-            parse_steps.append(f'get_json exception: {type(json_error).__name__}: {str(json_error)}')
-            data = None
-
-        if data is None:
-            raw_body = request.get_data(cache=False, as_text=True) or ''
-            parse_steps.append(f'raw_body_length={len(raw_body)}')
-            if raw_body.strip():
-                try:
-                    data = json.loads(raw_body)
-                    parse_steps.append('json.loads(raw_body) success')
-                except json.JSONDecodeError as e:
-                    return jsonify({
-                        'success': False,
-                        'message': f'Invalid JSON: {e.msg} at pos {e.pos}'
-                    }), 400
-            elif request.form:
-                data = request.form.to_dict(flat=True)
-                parse_steps.append('parsed request.form')
-
-        if not data or not data.get('video_id'):
-            return jsonify({
-                'success': False,
-                'message': 'Video ID is required'
-            }), 400
-
-        room = Room.find_by_id(room_id)
-        if not room:
-            return jsonify({
-                'success': False,
-                'message': 'Room not found'
-            }), 404
-
-        if str(room.get('host_id')) != str(user_id):
-            return jsonify({
-                'success': False,
-                'message': 'Only room host can set video'
-            }), 403
-
-        # Update room with new video (normalize to google_drive type)
-        collection = Room.get_collection()
-        result = collection.update_one(
-            {'room_id': room_id},
-            {'$set': {
-                'movie_source': {
-                    'type': 'google_drive',
-                    'video_id': data['video_id'],
-                    'video_name': data.get('video_name', '')
-                },
-                'updated_at': datetime.utcnow()
-            }}
-        )
-
-        if result.modified_count == 0:
-            return jsonify({
-                'success': False,
-                'message': 'Failed to update video'
-            }), 500
-
-        # Fetch and return the updated room to clients (aligns with frontend expectations)
-        updated_room = Room.find_by_id(room_id)
-        if updated_room and '_id' in updated_room:
-            del updated_room['_id']
-        if updated_room:
-            updated_room['password_required'] = bool(updated_room.get('password_hash') or updated_room.get('password'))
-            if 'password_hash' in updated_room:
-                del updated_room['password_hash']
-            if 'password' in updated_room:
-                del updated_room['password']
-
-        # Broadcast video change to room via Socket.IO for all participants
-        try:
-            socketio.emit('video_changed', {
-                'room_id': room_id,
-                'movie_source': updated_room.get('movie_source', {})
-            }, to=room_id)
-        except Exception as emit_err:
-            print(f"⚠️ Failed to emit video_changed: {emit_err}")
-
-        return jsonify({
-            'success': True,
-            'message': 'Video updated successfully',
-            'room': updated_room
-        }), 200
-
-    except Exception as e:
-        print(f"❌ Error setting room video: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({
-            'success': False,
-            'message': str(e)
-        }), 500
-
-def _require_host(room_id, user_id):
-    """Fetch a room and verify user_id is its host. Returns (room, error_response)."""
-    room = Room.find_by_id(room_id)
-    if not room:
-        return None, (jsonify({'success': False, 'message': 'Room not found'}), 404)
-    if str(room.get('host_id')) != str(user_id):
-        return None, (jsonify({'success': False, 'message': 'Only room host can modify the playlist'}), 403)
-    return room, None
-
-def _verify_drive_access(user_id, video_id):
-    """Return True if user_id can currently access this Drive file. Called
-    right before broadcasting video_changed so a deleted/unshared file
-    doesn't get announced as playable to every viewer in the room."""
-    try:
-        svc = drive_service.user_service(user_id)
-        svc.files().get(fileId=video_id, fields='id').execute()
-        return True
-    except Exception:
-        return False
 
 @room_bp.route('/<string:room_id>/playlist', methods=['POST'])
 @token_required
 def add_playlist_item(room_id):
-    """Add an item to the room's playlist (host only)."""
-    try:
-        room, error = _require_host(room_id, g.current_user_id)
-        if error:
-            return error
+    room = _get_active_room(room_id)
+    _require_host(room, 'change the playlist')
+    data = json_body()
+    item_type = data.get('type')
+    if item_type == 'google_drive':
+        video_id = clean_text(data.get('video_id'), 'video_id', 200)
+        if not video_id:
+            raise ApiError('video_id is required for google_drive items', 400, 'validation_error')
+        item = {'type': 'google_drive', 'video_id': video_id,
+                'video_name': clean_text(data.get('video_name'), 'video_name', 300)}
+    elif item_type == 'direct_link':
+        item = {'type': 'direct_link', 'value': validate_video_url(data.get('value'))}
+    else:
+        raise ApiError("type must be 'google_drive' or 'direct_link'", 400, 'validation_error')
+    if len(room.get('playlist', [])) >= 100:
+        raise ApiError('The playlist is full (100 items).', 400, 'playlist_full')
+    item.update(item_id=str(uuid.uuid4()), added_by=g.current_user_id, added_at=datetime.utcnow().isoformat())
+    playlist = Room.push_playlist_item(room['room_id'], item)
+    _broadcast('playlist_updated', {'room_id': room['room_id'], 'playlist': playlist}, room['room_id'])
+    return jsonify({'success': True, 'playlist': playlist}), 201
 
-        data = request.get_json(silent=True) or {}
-        item_type = data.get('type')
-        video_name = data.get('video_name', '')
-
-        if item_type == 'google_drive':
-            video_id = data.get('video_id')
-            if not video_id:
-                return jsonify({'success': False, 'message': 'video_id is required for google_drive items'}), 400
-            item = {'item_id': str(uuid.uuid4()), 'type': 'google_drive', 'video_id': video_id, 'video_name': video_name}
-        elif item_type == 'direct_link':
-            value = data.get('value')
-            if not value:
-                return jsonify({'success': False, 'message': 'value is required for direct_link items'}), 400
-            item = {'item_id': str(uuid.uuid4()), 'type': 'direct_link', 'value': value}
-        else:
-            return jsonify({'success': False, 'message': "type must be 'google_drive' or 'direct_link'"}), 400
-
-        item['added_by'] = str(g.current_user_id)
-        item['added_at'] = datetime.utcnow().isoformat()
-
-        collection = Room.get_collection()
-        collection.update_one(
-            {'room_id': room_id},
-            {'$push': {'playlist': item}, '$set': {'updated_at': datetime.utcnow()}}
-        )
-
-        playlist = Room.find_by_id(room_id).get('playlist', [])
-        try:
-            socketio.emit('playlist_updated', {'room_id': room_id, 'playlist': playlist}, to=room_id)
-        except Exception as emit_err:
-            print(f"⚠️ Failed to emit playlist_updated: {emit_err}")
-
-        return jsonify({'success': True, 'playlist': playlist}), 201
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
 
 @room_bp.route('/<string:room_id>/playlist/<string:item_id>', methods=['DELETE'])
 @token_required
 def remove_playlist_item(room_id, item_id):
-    """Remove an item from the room's playlist (host only)."""
-    try:
-        room, error = _require_host(room_id, g.current_user_id)
-        if error:
-            return error
+    room = _get_active_room(room_id)
+    _require_host(room, 'change the playlist')
+    playlist = Room.pull_playlist_item(room['room_id'], item_id)
+    _broadcast('playlist_updated', {'room_id': room['room_id'], 'playlist': playlist}, room['room_id'])
+    return jsonify({'success': True, 'playlist': playlist})
 
-        collection = Room.get_collection()
-        collection.update_one(
-            {'room_id': room_id},
-            {'$pull': {'playlist': {'item_id': item_id}}, '$set': {'updated_at': datetime.utcnow()}}
-        )
-
-        playlist = Room.find_by_id(room_id).get('playlist', [])
-        try:
-            socketio.emit('playlist_updated', {'room_id': room_id, 'playlist': playlist}, to=room_id)
-        except Exception as emit_err:
-            print(f"⚠️ Failed to emit playlist_updated: {emit_err}")
-
-        return jsonify({'success': True, 'playlist': playlist}), 200
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
 
 @room_bp.route('/<string:room_id>/playlist/<string:item_id>/play', methods=['POST'])
 @token_required
 def play_playlist_item(room_id, item_id):
-    """Jump to playing a specific queued item (host only). The item stays
-    queued afterward — the host removes it manually if they don't want it
-    played again."""
+    room = _get_active_room(room_id)
+    _require_host(room, 'change the video')
+    item = next((i for i in room.get('playlist', []) if i.get('item_id') == item_id), None)
+    if not item:
+        raise ApiError('That playlist item no longer exists.', 404, 'playlist_item_not_found')
+    if item['type'] == 'google_drive':
+        if not _verify_drive_access(g.current_user_id, item.get('video_id')):
+            raise ApiError('This video is no longer accessible on Google Drive. It may have been deleted, '
+                           'unshared, or you may need to reconnect Google Drive.', 409, 'drive_file_unavailable')
+        movie_source = {'type': 'google_drive', 'video_id': item['video_id'], 'video_name': item.get('video_name', '')}
+    else:
+        movie_source = {'type': 'direct_link', 'value': item.get('value')}
+    return jsonify({'success': True, 'room': _apply_movie_source(room, movie_source)})
+
+
+# ---------------------------------------------------------------------------
+# Streaming (Google Drive videos are proxied with the *host's* credentials)
+# ---------------------------------------------------------------------------
+
+@room_bp.route('/<string:room_id>/stream-token', methods=['GET'])
+@token_required
+def get_stream_token(room_id):
+    """A short-lived token that lets this user's <video> element stream the
+    room's current Drive video. <video> can't send Authorization headers, so
+    the token goes in the URL; it is scoped to one room and useless elsewhere."""
+    room = _get_active_room(room_id)
+    if not _is_member(room, g.current_user_id):
+        raise ApiError('Join the room before streaming.', 403, 'not_in_room')
+    token = encode_token({'room_id': room['room_id'], 'user_id': g.current_user_id},
+                         settings.STREAM_TOKEN_EXPIRES_MIN, purpose=STREAM_PURPOSE)
+    return jsonify({'success': True, 'token': token, 'expires_in': settings.STREAM_TOKEN_EXPIRES_MIN * 60})
+
+
+@room_bp.route('/<string:room_id>/stream', methods=['GET'])
+def stream_room_video(room_id):
     try:
-        room, error = _require_host(room_id, g.current_user_id)
-        if error:
-            return error
+        claims = decode_token(request.args.get('t') or '', purpose=STREAM_PURPOSE)
+    except jwt.ExpiredSignatureError:
+        return error_response('Your video link expired. Reload the page to continue watching.', 401, 'stream_token_expired')
+    except jwt.InvalidTokenError:
+        return error_response('Invalid video link. Reload the page.', 401, 'stream_token_invalid')
 
-        item = next((i for i in room.get('playlist', []) if i.get('item_id') == item_id), None)
-        if not item:
-            return jsonify({'success': False, 'message': 'Playlist item not found'}), 404
+    room = Room.find_by_id(room_id)
+    if not room or claims.get('room_id') != room['room_id']:
+        return error_response('Invalid video link. Reload the page.', 401, 'stream_token_invalid')
+    if not room.get('is_active', True):
+        return error_response('This room has been closed by the host.', 410, 'room_closed')
 
-        if item['type'] == 'google_drive':
-            if not _verify_drive_access(g.current_user_id, item.get('video_id')):
-                return jsonify({
-                    'success': False,
-                    'message': 'This video is no longer accessible on Google Drive. It may have been deleted, unshared, or you may need to reconnect Google Drive.'
-                }), 409
-            movie_source = {'type': 'google_drive', 'video_id': item.get('video_id'), 'video_name': item.get('video_name', '')}
-        else:
-            movie_source = {'type': 'direct_link', 'value': item.get('value')}
+    source = room.get('movie_source') or {}
+    video_id = source.get('video_id') if source.get('type') == 'google_drive' else None
+    if not video_id:
+        return error_response('This room is not playing a Google Drive video.', 409, 'no_drive_video')
+    requested = request.args.get('v')
+    if requested and requested != video_id:
+        return error_response('The host changed the video. Reloading…', 409, 'video_changed')
 
-        collection = Room.get_collection()
-        collection.update_one(
-            {'room_id': room_id},
-            {'$set': {'movie_source': movie_source, 'updated_at': datetime.utcnow()}}
-        )
+    host_id = room['host_id']
+    viewer_is_host = str(claims.get('user_id')) == str(host_id)
+    try:
+        status, headers, generate = drive_service.open_stream(host_id, video_id, request.headers.get('Range'))
+    except DriveNotConnected:
+        msg = ('Connect your Google Drive to play this video.' if viewer_is_host
+               else "The host's Google Drive is not connected, so this video can't play right now.")
+        return error_response(msg, 409, 'host_drive_not_connected')
+    except RefreshError:
+        msg = ('Your Google Drive connection expired. Please reconnect Google Drive.' if viewer_is_host
+               else "The host's Google Drive connection expired. Ask the host to reconnect Google Drive.")
+        return error_response(msg, 409, 'host_drive_reauth_required')
+    except DriveStreamError as e:
+        return error_response(e.message, e.status, f'drive_{e.reason or "error"}')
 
-        updated_room = Room.find_by_id(room_id)
-        if updated_room and '_id' in updated_room:
-            del updated_room['_id']
-        if updated_room:
-            updated_room['password_required'] = bool(updated_room.get('password_hash') or updated_room.get('password'))
-            updated_room.pop('password_hash', None)
-            updated_room.pop('password', None)
-
-        try:
-            socketio.emit('video_changed', {'room_id': room_id, 'movie_source': movie_source}, to=room_id)
-        except Exception as emit_err:
-            print(f"⚠️ Failed to emit video_changed: {emit_err}")
-
-        return jsonify({'success': True, 'room': updated_room}), 200
-    except Exception as e:
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+    # Never let the browser treat proxied bytes as a document on our origin.
+    upstream_type = (headers.get('Content-Type') or '').split(';')[0].strip().lower()
+    headers['Content-Type'] = upstream_type if upstream_type.startswith('video/') else 'application/octet-stream'
+    headers['X-Content-Type-Options'] = 'nosniff'
+    headers['Content-Security-Policy'] = "default-src 'none'; sandbox"
+    headers['Cache-Control'] = 'private, no-store'
+    return Response(stream_with_context(generate()), status=status, headers=headers, direct_passthrough=True)

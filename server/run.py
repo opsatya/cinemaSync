@@ -1,26 +1,23 @@
-# eventlet.monkey_patch() MUST run before anything else is imported —
-# including Flask, pymongo, etc. Patching after those modules have already
-# bound their own references to stdlib socket/threading/ssl leaves them
-# half-patched, which throws "exception was thrown while monkey_patching"
-# at runtime instead of actually enabling cooperative I/O.
-try:
-    import eventlet
-    eventlet.monkey_patch()
-    USING_EVENTLET = True
-except Exception:
-    USING_EVENTLET = False
+# eventlet.monkey_patch() must run before Flask, pymongo, requests, etc. are
+# imported, or they keep un-patched (blocking) socket/threading references.
+import eventlet
 
-from app import create_app
-from app.socket_manager import socketio
+eventlet.monkey_patch()
+
+import os  # noqa: E402
+
+from app import create_app  # noqa: E402
+from app.socket_manager import socketio  # noqa: E402
 
 app = create_app()
 
 if __name__ == '__main__':
-    # Do NOT pass allow_unsafe_werkzeug; that forces Werkzeug dev server which does not support WebSocket.
-    # With eventlet installed, this will run an eventlet WSGI server that supports WebSocket.
+    # Local development only. Production runs gunicorn with one eventlet worker
+    # (see Dockerfile). socketio.run uses eventlet's WSGI server, which supports WebSockets.
     socketio.run(
         app,
-        host='127.0.0.1',
-        port=5000,
-        debug=True
+        host=os.getenv('HOST', '127.0.0.1'),
+        port=int(os.getenv('PORT', '5000')),
+        debug=os.getenv('FLASK_DEBUG', 'false').lower() == 'true',
+        use_reloader=False,
     )

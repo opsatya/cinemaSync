@@ -1,201 +1,202 @@
-import { useState, useEffect } from 'react';
-import { 
-  createUserWithEmailAndPassword, 
-  signInWithEmailAndPassword, 
-  signOut, 
+import { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
   onAuthStateChanged,
   GoogleAuthProvider,
   signInWithPopup,
-  updateProfile
+  updateProfile,
 } from 'firebase/auth';
 import { auth } from '../firebase/config';
-import { exchangeToken, testBackendConnectivity } from '../utils/api';
+import { exchangeToken, setSessionInvalidHandler } from './api';
 import { isJwtExpired } from './jwt';
 
+const TOKEN_KEY = 'backendToken';
 const TOKEN_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
+const FIREBASE_MESSAGES = {
+  'auth/email-already-in-use': 'This email is already registered. Try signing in instead.',
+  'auth/invalid-email': 'Please enter a valid email address.',
+  'auth/weak-password': 'Password is too weak. Use at least 6 characters.',
+  'auth/wrong-password': 'Incorrect email or password.',
+  'auth/user-not-found': 'Incorrect email or password.',
+  'auth/invalid-credential': 'Incorrect email or password.',
+  'auth/too-many-requests': 'Too many attempts. Please wait a few minutes and try again.',
+  'auth/network-request-failed': 'Network error. Check your internet connection and try again.',
+  'auth/popup-closed-by-user': 'The Google sign-in window was closed before finishing.',
+  'auth/cancelled-popup-request': 'The Google sign-in window was closed before finishing.',
+  'auth/popup-blocked': 'Your browser blocked the Google sign-in popup. Allow popups for this site and try again.',
+  'auth/unauthorized-domain': 'This website domain is not authorised for sign-in yet. (Admin: add it in Firebase → Authentication → Settings → Authorized domains.)',
+  'auth/user-disabled': 'This account has been disabled.',
+};
+
+const friendlyError = (err) => FIREBASE_MESSAGES[err?.code] || err?.message || 'Sign-in failed. Please try again.';
+
 /**
- * Custom hook for Firebase authentication with backend token exchange
- * Provides methods for authentication and user state management
+ * Firebase handles identity; the backend issues its own session JWT
+ * ("backendToken") in exchange for a Firebase ID token. A user only counts as
+ * signed in when BOTH exist — if the exchange fails we sign out of Firebase
+ * too, instead of leaving a half-signed-in user whose every API call fails.
  */
 export const useFirebaseAuth = () => {
   const [currentUser, setCurrentUser] = useState(null);
   const [backendToken, setBackendToken] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const inflight = useRef(null); // de-dupes concurrent exchanges (login + auth listener)
 
-  // Utility: normalize Firebase errors
-  const getErrorMessage = (err) => {
-    if (!err || !err.code) return err?.message || 'Unknown error';
-    switch (err.code) {
-      case 'auth/email-already-in-use':
-        return 'This email is already registered.';
-      case 'auth/invalid-email':
-        return 'Invalid email format.';
-      case 'auth/wrong-password':
-        return 'Incorrect password.';
-      case 'auth/user-not-found':
-        return 'No account found with this email.';
-      case 'auth/popup-closed-by-user':
-        return 'Popup was closed before login could complete.';
-      default:
-        return err.message || 'Authentication failed';
-    }
-  };
-
-  // Exchange Firebase ID token for backend JWT
-  const exchangeForBackendToken = async (firebaseUser) => {
-    try {
-      if (!firebaseUser) {
-        setBackendToken(null);
-        localStorage.removeItem('backendToken');
-        return;
-      }
-
-      // Ensure backend is reachable
-      const isBackendReachable = await testBackendConnectivity();
-      if (!isBackendReachable) {
-        throw new Error('Backend is not reachable. Please check if the server is running.');
-      }
-
-      const idToken = await firebaseUser.getIdToken(true);
-      const identity = {
-        user_id: firebaseUser.uid,
-        name: firebaseUser.displayName || '',
-        email: firebaseUser.email || '',
-      };
-
-      const token = await exchangeToken(identity, idToken);
-
-      setBackendToken(token);
-      localStorage.setItem('backendToken', token);
-    } catch (err) {
-      console.error('Token exchange failed:', err);
-      setError(getErrorMessage(err));
-      setBackendToken(null);
-      localStorage.removeItem('backendToken');
-    }
-  };
-
-  // Register with email + password
-  const register = async (email, password, displayName) => {
-    try {
-      setError(null);
-      const userCredential = await createUserWithEmailAndPassword(auth, email, password);
-
-      if (displayName) {
-        await updateProfile(userCredential.user, { displayName });
-      }
-
-      await exchangeForBackendToken(userCredential.user);
-      return userCredential.user;
-    } catch (err) {
-      const msg = getErrorMessage(err);
-      setError(msg);
-      throw new Error(msg);
-    }
-  };
-
-  // Login with email + password
-  const login = async (email, password) => {
-    try {
-      setError(null);
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      await exchangeForBackendToken(userCredential.user);
-      return userCredential.user;
-    } catch (err) {
-      const msg = getErrorMessage(err);
-      setError(msg);
-      throw new Error(msg);
-    }
-  };
-
-  // Login with Google (popup only)
-  const loginWithGoogle = async () => {
-    try {
-      setError(null);
-      const provider = new GoogleAuthProvider();
-      provider.setCustomParameters({ prompt: 'select_account' });
-
-      const result = await signInWithPopup(auth, provider);
-      await exchangeForBackendToken(result.user);
-      return result.user;
-    } catch (err) {
-      const msg = getErrorMessage(err);
-      setError(msg);
-      throw new Error(msg);
-    }
-  };
-
-  // Logout
-  const logout = async () => {
-    try {
-      setError(null);
-      await signOut(auth);
-      setBackendToken(null);
-      localStorage.removeItem('backendToken');
-    } catch (err) {
-      const msg = getErrorMessage(err);
-      setError(msg);
-      throw new Error(msg);
-    }
-  };
-
-  // Refresh backend token manually
-  const refreshBackendToken = async () => {
-    if (currentUser) {
-      await exchangeForBackendToken(currentUser);
-    }
-  };
-
-  // Main auth listener
-  useEffect(() => {
-    let isMounted = true;
-
-    const unsubscribe = onAuthStateChanged(auth, async (user) => {
-      if (!isMounted) return;
-
-      setCurrentUser(user);
-
-      if (user) {
-        const existingToken = localStorage.getItem('backendToken');
-        if (existingToken && !isJwtExpired(existingToken)) {
-          setBackendToken(existingToken);
-        } else {
-          await exchangeForBackendToken(user);
-        }
-      } else {
-        setBackendToken(null);
-        localStorage.removeItem('backendToken');
-      }
-
-      setLoading(false);
-    });
-
-    return () => {
-      isMounted = false;
-      unsubscribe();
-    };
+  const clearSession = useCallback(() => {
+    setBackendToken(null);
+    localStorage.removeItem(TOKEN_KEY);
   }, []);
 
-  // A tab left open past the backend JWT's TTL would otherwise sit with a
-  // dead token until the next Firebase auth-state event (which may never
-  // come). Proactively refresh before it expires.
+  const exchangeForBackendToken = useCallback(async (firebaseUser, { forceRefresh = false } = {}) => {
+    if (!firebaseUser) {
+      clearSession();
+      return null;
+    }
+    if (inflight.current?.uid === firebaseUser.uid) return inflight.current.promise;
+
+    const promise = (async () => {
+      const idToken = await firebaseUser.getIdToken(forceRefresh);
+      const token = await exchangeToken(idToken);
+      localStorage.setItem(TOKEN_KEY, token);
+      setBackendToken(token);
+      return token;
+    })();
+    inflight.current = { uid: firebaseUser.uid, promise };
+    try {
+      return await promise;
+    } finally {
+      inflight.current = null;
+    }
+  }, [clearSession]);
+
+  /** Exchange or, if the backend refuses, sign out so the UI is consistent. */
+  const establishSession = useCallback(async (firebaseUser) => {
+    try {
+      return await exchangeForBackendToken(firebaseUser);
+    } catch (err) {
+      clearSession();
+      // Only a real rejection (401/403) ends the Firebase session. For network
+      // errors / 5xx / timeouts keep it, so a reload or retry signs straight in
+      // once the server is back.
+      if (err?.status === 401 || err?.status === 403) await signOut(auth).catch(() => {});
+      const msg = `Could not sign you in: ${err.message}`;
+      setError(msg);
+      throw new Error(msg);
+    }
+  }, [exchangeForBackendToken, clearSession]);
+
+  const register = async (email, password, displayName) => {
+    setError(null);
+    let cred;
+    try {
+      cred = await createUserWithEmailAndPassword(auth, email, password);
+      if (displayName) await updateProfile(cred.user, { displayName });
+    } catch (err) {
+      const msg = friendlyError(err);
+      setError(msg);
+      throw new Error(msg);
+    }
+    // getIdToken(true) so the new displayName is inside the token we exchange.
+    await cred.user.getIdToken(true);
+    await establishSession(cred.user);
+    return cred.user;
+  };
+
+  const login = async (email, password) => {
+    setError(null);
+    let cred;
+    try {
+      cred = await signInWithEmailAndPassword(auth, email, password);
+    } catch (err) {
+      const msg = friendlyError(err);
+      setError(msg);
+      throw new Error(msg);
+    }
+    await establishSession(cred.user);
+    return cred.user;
+  };
+
+  const loginWithGoogle = async () => {
+    setError(null);
+    let result;
+    try {
+      const provider = new GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      result = await signInWithPopup(auth, provider);
+    } catch (err) {
+      const msg = friendlyError(err);
+      setError(msg);
+      throw new Error(msg);
+    }
+    await establishSession(result.user);
+    return result.user;
+  };
+
+  const logout = useCallback(async () => {
+    setError(null);
+    clearSession();
+    await signOut(auth).catch(() => {});
+  }, [clearSession]);
+
+  const refreshBackendToken = useCallback(async () => {
+    if (auth.currentUser) await exchangeForBackendToken(auth.currentUser, { forceRefresh: true });
+  }, [exchangeForBackendToken]);
+
+  // Firebase session restore / sign-in / sign-out.
   useEffect(() => {
-    if (!currentUser || !backendToken) return;
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      setCurrentUser(user);
+      if (user) {
+        const cached = localStorage.getItem(TOKEN_KEY);
+        if (cached && !isJwtExpired(cached)) {
+          setBackendToken(cached);
+        } else {
+          await establishSession(user).catch(() => {});
+        }
+      } else {
+        clearSession();
+      }
+      setLoading(false);
+    });
+    return unsubscribe;
+  }, [establishSession, clearSession]);
+
+  // Backend says our session is invalid (expired/rotated secret): try one silent
+  // re-exchange; if that fails, sign out with an explanation.
+  useEffect(() => {
+    setSessionInvalidHandler(async () => {
+      if (!auth.currentUser) return;
+      try {
+        await exchangeForBackendToken(auth.currentUser, { forceRefresh: true });
+      } catch {
+        await logout();
+        setError('Your session has expired. Please sign in again.');
+      }
+    });
+    return () => setSessionInvalidHandler(null);
+  }, [exchangeForBackendToken, logout]);
+
+  // Refresh proactively before the backend JWT expires in a long-open tab.
+  useEffect(() => {
+    if (!currentUser || !backendToken) return undefined;
     const interval = setInterval(() => {
-      if (isJwtExpired(backendToken)) {
-        exchangeForBackendToken(currentUser);
+      if (isJwtExpired(backendToken, 10 * 60)) {
+        exchangeForBackendToken(currentUser).catch(() => {});
       }
     }, TOKEN_CHECK_INTERVAL_MS);
     return () => clearInterval(interval);
-  }, [currentUser, backendToken]);
+  }, [currentUser, backendToken, exchangeForBackendToken]);
 
   return {
     currentUser,
     backendToken,
     loading,
     error,
+    clearError: () => setError(null),
     register,
     login,
     loginWithGoogle,

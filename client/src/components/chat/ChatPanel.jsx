@@ -14,7 +14,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useAuth } from '../../context/AuthContext';
 import { socket } from '../../context/socket';
 
-const ChatPanel = ({ users, roomId, messages, setMessages }) => {
+const ChatPanel = ({ users, roomId, messages }) => {
   const theme = useTheme();
   const messagesEndRef = useRef(null);
   const [message, setMessage] = useState('');
@@ -41,12 +41,7 @@ const ChatPanel = ({ users, roomId, messages, setMessages }) => {
 
   const handleSendMessage = () => {
     if (message.trim() && currentUser) {
-      const messageData = {
-        room_id: roomId,
-        user_id: currentUser.uid,
-        message: message,
-      };
-      socket.emit('chat_message', messageData);
+      socket.emit('chat_message', { room_id: roomId, message: message.trim() });
       setMessage('');
     }
   };
@@ -64,15 +59,12 @@ const ChatPanel = ({ users, roomId, messages, setMessages }) => {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
-  const getSenderInfo = (userId) => {
-    if (userId === currentUser?.uid) {
+  const getSenderInfo = (msg) => {
+    if (msg.user_id === currentUser?.uid) {
       return { name: 'You', avatar: currentUser.displayName?.charAt(0) || 'Y' };
     }
-    const user = Object.values(userMap).find(u => u.user_id === userId);
-    return {
-      name: user?.name || userId.substring(0, 6),
-      avatar: user?.name?.charAt(0) || '?'
-    };
+    const name = msg.user_name || userMap[msg.user_id]?.name || 'Guest';
+    return { name, avatar: name.charAt(0).toUpperCase() };
   };
 
   return (
@@ -109,7 +101,7 @@ const ChatPanel = ({ users, roomId, messages, setMessages }) => {
         <AnimatePresence>
           {messages.map((msg) => (
             <motion.div
-              key={msg.timestamp || msg.id}
+              key={msg.id || msg.timestamp}
               initial={{ opacity: 0, y: 20 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.3 }}
@@ -150,12 +142,12 @@ const ChatPanel = ({ users, roomId, messages, setMessages }) => {
                       fontSize: '0.875rem',
                     }}
                   >
-                    {getSenderInfo(msg.user_id).avatar}
+                    {getSenderInfo(msg).avatar}
                   </Avatar>
                   <Box sx={{ flexGrow: 1 }}>
                     <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 0.5 }}>
                       <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
-                        {getSenderInfo(msg.user_id).name}
+                        {getSenderInfo(msg).name}
                       </Typography>
                       <Typography variant="caption" color="text.secondary">
                         {formatTime(msg.timestamp)}
@@ -189,10 +181,11 @@ const ChatPanel = ({ users, roomId, messages, setMessages }) => {
             fullWidth
             variant="outlined"
             placeholder="Type a message..."
+            inputProps={{ maxLength: 500, 'aria-label': 'Chat message' }}
             size="small"
             value={message}
             onChange={(e) => setMessage(e.target.value)}
-            onKeyPress={handleKeyPress}
+            onKeyDown={handleKeyPress}
             InputProps={{
               sx: {
                 borderRadius: '20px',

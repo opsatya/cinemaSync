@@ -1,24 +1,24 @@
 import { io } from 'socket.io-client';
 
-// Resolve socket URL: prefer explicit VITE_SOCKET_URL; else backend API origin; else same-origin; else fallback
-const envSocket = import.meta.env.VITE_SOCKET_URL;
-const apiBase = import.meta.env.VITE_API_BASE_URL;
-let apiOrigin = null;
-try {
-  if (apiBase) apiOrigin = new URL(apiBase).origin;
-} catch (_) {}
-let SOCKET_URL = envSocket || apiOrigin || (typeof window !== 'undefined' && window.location?.origin ? window.location.origin : null) || 'http://localhost:5000';
+// Same origin by default: Vite proxies /socket.io in dev, Nginx does in Docker/EC2.
+const resolveSocketUrl = () => {
+  if (import.meta.env.VITE_SOCKET_URL) return import.meta.env.VITE_SOCKET_URL;
+  if (import.meta.env.VITE_API_BASE_URL) {
+    try {
+      return new URL(import.meta.env.VITE_API_BASE_URL).origin;
+    } catch {
+      /* fall through to same-origin */
+    }
+  }
+  return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:5000';
+};
 
-if (import.meta.env.VITE_DEBUG_LOGS === 'true') {
-  // eslint-disable-next-line no-console
-  console.log('[Socket] Resolved SOCKET_URL =', SOCKET_URL);
-}
-
-
-export const socket = io(SOCKET_URL, {
+export const socket = io(resolveSocketUrl(), {
   autoConnect: false,
-  transports: ['polling', 'websocket'],
   path: '/socket.io',
+  transports: ['websocket', 'polling'],
+  reconnection: true,
+  reconnectionDelay: 1000,
+  reconnectionDelayMax: 10000,
   timeout: 20000,
-  withCredentials: false,
 });

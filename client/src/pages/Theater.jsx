@@ -1,1253 +1,596 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
-import { useParams } from 'react-router-dom';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
-  Box,
-  Container,
-  Grid,
-  Typography,
-  Paper,
-  IconButton,
-  Tooltip,
-  Drawer,
-  useTheme,
-  useMediaQuery,
-  Fab,
-  Zoom,
-  Button,
-  Dialog,
-  DialogTitle,
-  DialogContent,
-  DialogActions,
-  CircularProgress,
-  Alert,
-  Snackbar,
-  TextField,
+  Box, Container, Grid, Typography, Paper, IconButton, Tooltip, Drawer, useTheme, useMediaQuery,
+  Fab, Button, Dialog, DialogTitle, DialogContent, DialogActions, CircularProgress, Alert, Snackbar, TextField,
 } from '@mui/material';
 import {
-  PlayArrow,
-  Pause,
-  VolumeUp,
-  VolumeMute,
-  SkipNext,
-  Chat as ChatIcon,
-  PeopleAlt,
-  Share as ShareIcon,
-  Fullscreen,
-  Settings,
-  Close,
-  Movie,
+  PlayArrow, Pause, VolumeUp, VolumeOff, Chat as ChatIcon, PeopleAlt, Share as ShareIcon, Fullscreen, Close, Movie,
 } from '@mui/icons-material';
-import { motion, AnimatePresence } from 'framer-motion';
+import { AnimatePresence, motion } from 'framer-motion';
 
 import { useAuth } from '../context/AuthContext';
 import { socket } from '../context/socket';
-import { getRoomDetails, getUserDriveStreamUrl, setRoomVideo, addPlaylistItem, removePlaylistItem, playPlaylistItem } from '../utils/api';
+import {
+  getRoomDetails, getStreamToken, getRoomStreamUrl, setRoomVideo, addPlaylistItem, removePlaylistItem,
+  playPlaylistItem, driveConnectErrorMessage,
+} from '../utils/api';
 import { isDirectLinkType, isGoogleDriveType } from '../utils/movieSource';
-// Import components
 import VideoPlayer from '../components/theater/VideoPlayer';
 import ChatPanel from '../components/chat/ChatPanel';
 import UserList from '../components/theater/UserList';
 import PlaylistPanel from '../components/playlist/PlaylistPanel';
 import MovieBrowser from '../components/movies/MovieBrowser';
 
+const HEARTBEAT_MS = 5000;
+const JOIN_TIMEOUT_MS = 12000;
+const REACTIONS = ['😀', '😂', '👍', '❤️', '🔥', '🍿'];
+const FATAL_JOIN_CODES = new Set(['room_not_found', 'room_closed', 'room_full']);
+
+const syncFrom = (playback) => ({ time: Number(playback?.current_time) || 0, receivedAt: performance.now() });
+const TOKEN_REFRESH_COOLDOWN_MS = 30000;
+
 const Theater = () => {
-  const { roomId } = useParams();
+  const { roomId: rawRoomId } = useParams();
+  const roomId = (rawRoomId || '').toUpperCase();
+  const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const theme = useTheme();
-  const { currentUser, backendToken } = useAuth();
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
-  
-  // State for the theater
+  const { currentUser, backendToken, refreshBackendToken } = useAuth();
+
   const [room, setRoom] = useState(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [showChat, setShowChat] = useState(!isMobile);
-  const [showUserList, setShowUserList] = useState(false);
   const [users, setUsers] = useState([]);
   const [messages, setMessages] = useState([]);
-  const [showReaction, setShowReaction] = useState(false);
-  const [reaction, setReaction] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [shareOpen, setShareOpen] = useState(false);
-  const [shareMsg, setShareMsg] = useState('');
-  
-  // FIXED: Better joining state management
-  const [roomJoinStatus, setRoomJoinStatus] = useState('initial'); // 'initial', 'joining', 'joined', 'failed'
-  const [isHost, setIsHost] = useState(false);
-  
-  // Private room join state
-  const [passwordInput, setPasswordInput] = useState('');
-  const passwordRef = useRef('');
-  const [showPasswordDialog, setShowPasswordDialog] = useState(false);
-  const [joinError, setJoinError] = useState('');
-  const connectErrorTimer = useRef(null);
-  const reconnectAttempts = useRef(0);
-  const joinInProgress = useRef(false);
-  const joinTimeoutRef = useRef(null);
-  
-  // Movie selection state
-  const [selectedMovie, setSelectedMovie] = useState(null);
-  const [showMovieBrowser, setShowMovieBrowser] = useState(false);
-  // Whether the Movie Browser dialog is being used to change the room's
-  // current video ('change') or to queue a video into the playlist ('addToPlaylist')
-  const [movieBrowserMode, setMovieBrowserMode] = useState('change');
-  const videoRef = useRef(null);
+  // loading | connecting | needs_password | joining | joined
+  const [status, setStatus] = useState('loading');
+  const [fatal, setFatal] = useState(null);
+  const [toast, setToast] = useState(null);
+  const [reconnecting, setReconnecting] = useState(false);
 
-  // Derive presets from room.movie_source to avoid showing Browse UI when a video is already set
-  const hasPresetDrive =
-    isGoogleDriveType(room?.movie_source?.type) &&
-    Boolean(room?.movie_source?.video_id || room?.movie_source?.value);
-  const hasPresetDirect =
-    isDirectLinkType(room?.movie_source?.type) && Boolean(room?.movie_source?.value);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [sync, setSync] = useState(null);
+  const [isMuted, setIsMuted] = useState(false);
+  const [streamToken, setStreamToken] = useState(null);
 
+  const [password, setPassword] = useState('');
+  const [passwordError, setPasswordError] = useState('');
+  const [showChat, setShowChat] = useState(!isMobile);
+  const [showUsers, setShowUsers] = useState(false);
+  const [browser, setBrowser] = useState(null); // null | 'change' | 'addToPlaylist'
+  const [reaction, setReaction] = useState(null);
 
-  // FIXED: Helper to check if user can control playback (now includes host check)
-  const canControlPlayback = useCallback(() => {
-    return roomJoinStatus === 'joined' && currentUser && selectedMovie && isHost;
-  }, [roomJoinStatus, currentUser, selectedMovie, isHost]);
+  const playerRef = useRef(null);
+  // Remember a room password for this browser tab so a refresh doesn't re-prompt.
+  const pwKey = `cinemasync-room-pw-${roomId}`;
+  const passwordRef = useRef(sessionStorage.getItem(pwKey) || '');
+  const statusRef = useRef(status);
+  const joinTimer = useRef(null);
+  const loadedRef = useRef(false);
+  const lastRefreshRef = useRef(0);
+  const tokenRef = useRef(backendToken);
+  const roomRef = useRef(room);
+  statusRef.current = status;
+  roomRef.current = room;
 
-  // Gate all emits until joined; optional ack callback
-  const emitSafe = useCallback((event, payload, ack) => {
-    if (roomJoinStatus !== 'joined') {
-      console.warn('[Socket] Blocked emit until joined:', event);
-      return;
-    }
-    try {
-      if (typeof ack === 'function') {
-        socket.emit(event, payload, ack);
-      } else {
-        socket.emit(event, payload);
-      }
-    } catch (e) {
-      console.warn('[Socket] emit failed:', event, e);
-    }
-  }, [roomJoinStatus]);
+  const isHost = Boolean(room && currentUser && String(room.host_id) === String(currentUser.uid));
+  const source = room?.movie_source || {};
+  const driveVideoId = isGoogleDriveType(source.type) ? source.video_id : null;
+  const directUrl = isDirectLinkType(source.type) ? source.value : null;
+  const joined = status === 'joined';
 
-  // FIXED: Helper to check if user is host (normalized string compare)
-  const checkIfHost = useCallback((roomData, userId) => {
-    if (!roomData || !userId) return false;
-    return String(roomData.host_id) === String(userId);
-  }, []);
-  
-  // Share room link helper using Web Share API with clipboard fallback
-  const shareRoomLink = useCallback(async () => {
-    try {
-      const url = `${window.location.origin}/theater/${roomId}`;
-      const title = room?.name || 'CinemaSync Room';
-      const text = 'Join my CinemaSync room';
-      if (navigator.share) {
-        await navigator.share({ title, text, url });
-        setShareMsg('Share dialog opened');
-      } else {
-        await navigator.clipboard.writeText(url);
-        setShareMsg('Link copied to clipboard');
-      }
-      setShareOpen(true);
-    } catch (e) {
-      try {
-        const fallbackUrl = `${window.location.origin}/theater/${roomId}`;
-        await navigator.clipboard.writeText(fallbackUrl);
-        setShareMsg('Link copied to clipboard');
-        setShareOpen(true);
-      } catch {
-        setError('Failed to share/copy room link');
-      }
-    }
-  }, [room?.name, roomId]);
-  
-  // Fetch room details on mount
+  const notify = useCallback((message, severity = 'error') => setToast({ message, severity, key: Date.now() }), []);
+
+  // Messages from the Google OAuth redirect (?drive=connected / ?drive=error).
   useEffect(() => {
-    const fetchRoom = async () => {
-      try {
-        setLoading(true);
-        console.log('🏠 [Theater] Fetching room details for:', roomId);
-        
-        const roomDetails = await getRoomDetails(roomId);
-        console.log('🏠 [Theater] Room details loaded:', roomDetails);
-        
-        setRoom(roomDetails);
-        setUsers(roomDetails.participants || []);
-        setIsHost(checkIfHost(roomDetails, currentUser?.uid));
+    const drive = searchParams.get('drive');
+    if (!drive) return;
+    if (drive === 'connected') notify('Google Drive connected.', 'success');
+    else notify(driveConnectErrorMessage(searchParams.get('drive_error')));
+    setSearchParams({}, { replace: true });
+  }, [searchParams, setSearchParams, notify]);
 
-        // Debug log for host detection
-        console.log('[DEBUG] currentUser.uid:', currentUser?.uid);
-        console.log('[DEBUG] room.host_id:', roomDetails?.host_id);
-        console.log('[DEBUG] isHost:', checkIfHost(roomDetails, currentUser?.uid));
-        
-        // CRITICAL FIX: Initialize selectedMovie from room.movie_source for Drive or Direct Link
-        if (roomDetails.movie_source) {
-          const ms = roomDetails.movie_source || {};
-          const type = String(ms.type || '').toLowerCase();
-          const fileId = ms.video_id || ms.value || null;
-          const hasDirectUrl = typeof ms.value === 'string' && /^https?:\/\//i.test(ms.value || '');
-
-          console.log('🧩 [Theater] movie_source from room:', {
-            type,
-            valuePreview: typeof ms.value === 'string' ? ms.value.slice(0, 64) : ms.value,
-            video_id: ms.video_id,
-            video_name: ms.video_name,
-          });
-
-          if (isGoogleDriveType(type)) {
-            if (fileId) {
-              setSelectedMovie({
-                kind: 'drive',
-                id: fileId,
-                name: ms.video_name || 'Google Drive Video'
-              });
-              console.log('✅ [Theater] Initialized selectedMovie from Drive id/value.');
-            } else {
-              console.warn('⚠️ [Theater] Drive source provided but missing video_id/value.');
-            }
-          } else if (isDirectLinkType(type)) {
-            if (hasDirectUrl) {
-              setSelectedMovie({
-                kind: 'direct',
-                url: ms.value,
-                name: 'Direct Video'
-              });
-              console.log('✅ [Theater] Initialized selectedMovie from Direct Link.');
-            } else {
-              console.warn('⚠️ [Theater] Direct link source missing a valid URL.');
-            }
-          }
-          // For 'uploadlater' or unknown types, selectedMovie remains null (correct)
+  // 1) Load room details over HTTP once (gives clean 404/closed errors before sockets).
+  //    A refreshed session token must not reload the room and tear down the player.
+  useEffect(() => {
+    if (!backendToken || loadedRef.current) return undefined;
+    let cancelled = false;
+    getRoomDetails(roomId, backendToken)
+      .then((details) => {
+        if (cancelled) return;
+        loadedRef.current = true;
+        if (details.is_active === false) {
+          setFatal({ title: 'Room closed', message: 'This room has been closed by the host.' });
+          return;
         }
-        
-        // Check if room requires password. `password_required` (not
-        // `is_private`, which just means "not publicly listed", and not
-        // `password`, which the backend never sends back) is the field the
-        // backend computes specifically to answer this question.
-        if (roomDetails.password_required && roomJoinStatus !== 'joined') {
-          setShowPasswordDialog(true);
-        }
-      } catch (err) {
-        console.error('❌ [Theater] Failed to fetch room details:', err);
-        setError(err.message || 'Could not load room.');
-      } finally {
-        setLoading(false);
-      }
-    };
-    
-    if (roomId && currentUser) {
-      fetchRoom();
-    }
-  }, [roomId, currentUser?.uid, checkIfHost]);
-
-  const showReactionBubble = useCallback((emoji) => {
-    setReaction(emoji);
-    setShowReaction(true);
-    setTimeout(() => setShowReaction(false), 2000);
-  }, []);
-
-  // FIXED: Better join attempt logic
-  const attemptJoin = useCallback(() => {
-    if (!socket.connected || !room || !currentUser) {
-      console.log('⏸️ [Theater] Cannot join: missing requirements', {
-        connected: socket.connected,
-        hasRoom: !!room,
-        hasUser: !!currentUser
+        setRoom(details);
+        setStatus('connecting');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setFatal({
+          title: err.code === 'room_not_found' ? 'Room not found' : 'Could not open this room',
+          message: err.message,
+          retry: err.code !== 'room_not_found',
+        });
       });
-      return;
-    }
-    
-    if (roomJoinStatus === 'joined' || joinInProgress.current) {
-      console.log('⏸️ [Theater] Already joined or joining in progress');
-      return;
-    }
+    return () => { cancelled = true; };
+  }, [roomId, backendToken]);
 
-    const payload = { room_id: roomId, user_id: currentUser.uid };
-    const enteredPassword = (passwordRef.current || '').trim();
-    const requiresPassword = Boolean(room?.password_required) || enteredPassword.length > 0;
-    
-    if (requiresPassword) {
-      if (!enteredPassword) {
-        console.log('🔒 [Theater] Password required, showing dialog');
-        setShowPasswordDialog(true);
-        return;
+  const applyJoinedRoom = useCallback((data) => {
+    const r = data.room;
+    clearTimeout(joinTimer.current);
+    setRoom((prev) => ({ ...(prev || {}), ...r }));
+    setUsers(r.participants || []);
+    setIsPlaying(Boolean(r.playback_state?.is_playing));
+    setSync(syncFrom(r.playback_state));
+    setPasswordError('');
+    setStatus('joined');
+    if (passwordRef.current) sessionStorage.setItem(pwKey, passwordRef.current);
+  }, [pwKey]);
+
+  const emitJoin = useCallback(() => {
+    if (!socket.connected) return;
+    const payload = { room_id: roomId };
+    if (passwordRef.current) payload.password = passwordRef.current;
+    setStatus((s) => (s === 'joined' ? s : 'joining'));
+    clearTimeout(joinTimer.current);
+    joinTimer.current = setTimeout(() => {
+      if (statusRef.current === 'joining') {
+        setStatus('connecting');
+        notify('Joining is taking longer than usual. Retrying…', 'warning');
+        emitJoin();
       }
-      payload.password = enteredPassword;
-    }
-    
-    console.log('📡 [Theater] Attempting to join room:', { ...payload, password: payload.password ? '***' : undefined });
-    setRoomJoinStatus('joining');
-    joinInProgress.current = true;
-    socket.emit('join_room', payload, (resp) => {
-      // Prefer ack to avoid generic 'error' event spam
-      if (resp && resp.error) {
-        setJoinError(resp.error);
-        setShowPasswordDialog(true);
-        setRoomJoinStatus('failed');
-        joinInProgress.current = false;
+    }, JOIN_TIMEOUT_MS);
+    socket.emit('join_room', payload, (ack) => {
+      if (!ack?.error) return; // success arrives as 'room_joined'
+      clearTimeout(joinTimer.current);
+      if (ack.code === 'invalid_password' || ack.code === 'rate_limited') {
+        sessionStorage.removeItem(pwKey);
+        setPasswordError(ack.code === 'invalid_password' && passwordRef.current ? 'Incorrect password. Please try again.' : (ack.code === 'rate_limited' ? ack.error : ''));
+        setStatus('needs_password');
+      } else if (FATAL_JOIN_CODES.has(ack.code)) {
+        setFatal({ title: ack.code === 'room_full' ? 'Room is full' : 'Room unavailable', message: ack.error });
+      } else {
+        setFatal({ title: 'Could not join the room', message: ack.error, retry: true });
       }
     });
-    // Safety timeout to prevent getting stuck in "joining"
-    if (joinTimeoutRef.current) {
-      clearTimeout(joinTimeoutRef.current);
-    }
-    joinTimeoutRef.current = setTimeout(() => {
-      if (joinInProgress.current) {
-        console.warn('⏱️ [Theater] Join timed out; resetting state');
-        setRoomJoinStatus('failed');
-        joinInProgress.current = false;
-        setError('Joining the room timed out. Please retry or check the password/network.');
-      }
-      joinTimeoutRef.current = null;
-    }, 10000);
-  }, [room, currentUser, roomId]);
+  }, [roomId, notify, pwKey]);
 
-  // Socket.IO connection and event handling
+  const hasRoom = Boolean(room?.room_id);
+
+  // A new session token only matters for the *next* socket handshake; an open
+  // socket stays as it is. Reconnect if we were rejected for an old token.
   useEffect(() => {
-    if (!roomId || !currentUser) return;
+    tokenRef.current = backendToken;
+    socket.auth = { token: backendToken };
+    if (backendToken && hasRoom && !fatal && !socket.connected) socket.connect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backendToken]);
 
-    // Attach auth for backend validation if available
-    if (backendToken) {
-      socket.auth = { token: backendToken };
-      console.log('🔐 [Socket] Auth token attached for connection.');
-    }
+  // 2) Socket connection + room events.
+  useEffect(() => {
+    if (!hasRoom || !tokenRef.current || fatal) return undefined;
+    socket.auth = { token: tokenRef.current };
 
-    // FIXED: Enhanced event handlers with better state management
     const onConnect = () => {
-      console.log('🔌 [Socket] Connected. Will attempt room join...');
-      setError(null);
-      if (connectErrorTimer.current) {
-        clearTimeout(connectErrorTimer.current);
-        connectErrorTimer.current = null;
-      }
-      attemptJoin();
-    };
-
-    const onRoomJoined = (data) => {
-      console.log('✅ [Socket] Room joined successfully:', data);
-      setJoinError('');
-      setShowPasswordDialog(false);
-      setRoom(data.room);
-      setUsers(data.room.participants);
-      setIsPlaying(data.room.playback_state.is_playing);
-      setCurrentTime(data.room.playback_state.current_time || 0);
-      setIsHost(checkIfHost(data.room, currentUser?.uid));
-
-      // Initialize selectedMovie from room data if available (covers Drive and Direct Link)
-      try {
-        const ms = data.room?.movie_source;
-        const t = String(ms?.type || '').toLowerCase();
-        const fileId = ms?.video_id || ms?.value || null;
-        const directUrl = typeof ms?.value === 'string' ? ms.value : null;
-
-        if (isGoogleDriveType(t)) {
-          if (fileId) {
-            setSelectedMovie({
-              kind: 'drive',
-              id: fileId,
-              name: ms?.video_name || 'Google Drive Video'
-            });
-            console.log('✅ [Theater] onRoomJoined initialized selectedMovie from Drive.');
-          } else {
-            console.warn('⚠️ [Theater] onRoomJoined Drive source present but missing file id.');
-          }
-        } else if (isDirectLinkType(t)) {
-          if (directUrl) {
-            setSelectedMovie({
-              kind: 'direct',
-              url: directUrl,
-              name: 'Direct Video'
-            });
-            console.log('✅ [Theater] onRoomJoined initialized selectedMovie from Direct Link.');
-          } else {
-            console.warn('⚠️ [Theater] onRoomJoined Direct Link source missing URL.');
-          }
-        }
-      } catch (e) {
-        console.warn('⚠️ [Theater] Failed to initialize selectedMovie on room_joined:', e);
-      }
-      
-      // FIXED: Update join status
-      setRoomJoinStatus('joined');
-      joinInProgress.current = false;
-      // Clear any pending join timeout
-      if (joinTimeoutRef.current) {
-        clearTimeout(joinTimeoutRef.current);
-        joinTimeoutRef.current = null;
-      }
-      
-      console.log('🎭 [Theater] User role:', {
-        isHost: checkIfHost(data.room, currentUser?.uid),
-        canControl: checkIfHost(data.room, currentUser?.uid)
-      });
-    };
-
-    const onUserJoined = (data) => {
-      console.log('👤 [Socket] User joined:', data);
-      setUsers(data.participants);
-    };
-
-    const onUserLeft = (data) => {
-      console.log('👋 [Socket] User left:', data);
-      setUsers(data.participants);
-    };
-
-    const onPlaybackUpdated = (data) => {
-      console.log('▶️ [Socket] Playback updated:', data.playback_state);
-      setIsPlaying(data.playback_state.is_playing);
-      setCurrentTime(data.playback_state.current_time || 0);
-    };
-
-    const onNewChat = (msg) => {
-      console.log('💬 [Socket] New chat message:', msg);
-      setMessages((prev) => [...prev, msg]);
-    };
-
-    const onNewReaction = (data) => {
-      console.log('😀 [Socket] New reaction:', data);
-      showReactionBubble(data.reaction);
-    };
-
-    // When host changes the movie, sync all participants
-    const onVideoChanged = (payload) => {
-      try {
-        const ms = payload?.movie_source || {};
-        const t = String(ms?.type || '').toLowerCase();
-        if (isGoogleDriveType(t)) {
-          if (ms.video_id) {
-            setSelectedMovie({ kind: 'drive', id: ms.video_id, name: ms.video_name || 'Google Drive Video' });
-          }
-        } else if (isDirectLinkType(t) && ms.value) {
-          setSelectedMovie({ kind: 'direct', url: ms.value, name: 'Direct Video' });
-        }
-        setRoom((prev) => ({ ...(prev || {}), movie_source: ms }));
-        console.log('🔄 [Theater] Applied video_changed:', ms);
-      } catch (e) {
-        console.warn('⚠️ [Theater] Failed to apply video_changed:', e);
-      }
-    };
-
-    // Keep the playlist in sync whenever the host adds/removes a queued video
-    const onPlaylistUpdated = (data) => {
-      setRoom((prev) => ({ ...(prev || {}), playlist: data?.playlist || [] }));
-    };
-
-    // FIXED: Enhanced error handling
-    const onServerError = (err) => {
-      const msg = err?.message || 'Unknown server error';
-      console.error('❌ [Socket] Server error:', msg);
-      // Clear any pending join timeout on server error
-      if (joinTimeoutRef.current) {
-        clearTimeout(joinTimeoutRef.current);
-        joinTimeoutRef.current = null;
-      }
-      
-      if (/not in room/i.test(msg)) {
-        console.warn('🔄 [Socket] User not in room, resetting join status');
-        setRoomJoinStatus('failed');
-        joinInProgress.current = false;
-        setError('You need to join the room first. Please refresh the page.');
-      } else if (/invalid password/i.test(msg)) {
-        setJoinError('Invalid password. Please try again.');
-        setShowPasswordDialog(true);
-        setRoomJoinStatus('failed');
-        joinInProgress.current = false;
+      setReconnecting(false);
+      const r = roomRef.current || {};
+      if (r.password_required && !passwordRef.current && String(r.host_id) !== String(currentUser?.uid)) {
+        setStatus('needs_password');
       } else {
-        setError(`Server error: ${msg}`);
+        emitJoin();
       }
     };
-
-    const onConnectError = (err) => {
-      if (socket.connected) {
-        console.debug('Socket connect_error while connected (ignored):', err?.message || err);
-        return;
-      }
-      const msg = (err && (err.message || err.description)) || 'Unknown error';
-      if (connectErrorTimer.current) clearTimeout(connectErrorTimer.current);
-      connectErrorTimer.current = setTimeout(() => {
-        if (!socket.connected && reconnectAttempts.current >= 3) {
-          setError(`Socket connect error: ${msg}`);
-        }
-      }, 4000);
-    };
-
-    // Register all socket event listeners
-    socket.on('connect', onConnect);
-    socket.on('room_joined', onRoomJoined);
-    socket.on('user_joined', onUserJoined);
-    socket.on('user_left', onUserLeft);
-    socket.on('playback_updated', onPlaybackUpdated);
-    socket.on('new_chat_message', onNewChat);
-    socket.on('new_reaction', onNewReaction);
-    socket.on('video_changed', onVideoChanged);
-    socket.on('playlist_updated', onPlaylistUpdated);
-    socket.on('error', onServerError);
-    socket.on('connect_error', onConnectError);
-
-    // Connect if not already connected
-    const engine = socket.io?.engine;
-    const opening = socket.connected ? false : (engine?.readyState === 'opening');
-    if (!socket.connected && !opening) {
-      console.log('🔁 [Socket] Initiating connection...');
-      socket.connect();
-    }
-
-    return () => {
-      // Cleanup: leave room and remove listeners
-      if (currentUser && roomJoinStatus === 'joined') {
-        console.log('🚪 [Socket] Leaving room on cleanup');
-        socket.emit('leave_room', { room_id: roomId, user_id: currentUser.uid });
-      }
-      
-      socket.off('connect', onConnect);
-      socket.off('room_joined', onRoomJoined);
-      socket.off('user_joined', onUserJoined);
-      socket.off('user_left', onUserLeft);
-      socket.off('playback_updated', onPlaybackUpdated);
-      socket.off('new_chat_message', onNewChat);
-      socket.off('new_reaction', onNewReaction);
-      socket.off('video_changed', onVideoChanged);
-      socket.off('playlist_updated', onPlaylistUpdated);
-      socket.off('error', onServerError);
-      socket.off('connect_error', onConnectError);
-      
-      if (connectErrorTimer.current) {
-        clearTimeout(connectErrorTimer.current);
-        connectErrorTimer.current = null;
-      }
-      if (joinTimeoutRef.current) {
-        clearTimeout(joinTimeoutRef.current);
-        joinTimeoutRef.current = null;
-      }
-      reconnectAttempts.current = 0;
-      joinInProgress.current = false;
-    };
-  }, [roomId, currentUser?.uid, backendToken, attemptJoin, showReactionBubble, checkIfHost]);
-
-  // Re-attempt join when conditions are met
-  useEffect(() => {
-    if (room && roomJoinStatus === 'initial') {
-      attemptJoin();
-    }
-  }, [room, roomJoinStatus, attemptJoin]);
-
-  // Sync selectedMovie whenever room.movie_source changes (covers navigation from My Rooms)
-  useEffect(() => {
-    try {
-      const ms = room?.movie_source;
-      if (!ms) return;
-      const t = String(ms.type || '').toLowerCase();
-      if (isGoogleDriveType(t)) {
-        const id = ms.video_id || ms.value;
-        if (id && (!selectedMovie || selectedMovie.kind !== 'drive' || selectedMovie.id !== id)) {
-          setSelectedMovie({
-            kind: 'drive',
-            id,
-            name: ms.video_name || 'Google Drive Video'
-          });
-        }
-      } else if (isDirectLinkType(t)) {
-        const url = ms.value;
-        if (url && (!selectedMovie || selectedMovie.kind !== 'direct' || selectedMovie.url !== url)) {
-          setSelectedMovie({
-            kind: 'direct',
-            url,
-            name: 'Direct Video'
-          });
-        }
-      }
-    } catch (e) {
-      // no-op
-    }
-  }, [room?.movie_source]);
-
-  // Keyboard shortcuts: Space toggles play/pause when joined and a movie is selected
-  useEffect(() => {
-    const onKeyDown = (e) => {
-      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
-      const isTyping = tag === 'input' || tag === 'textarea' || (e.target && e.target.isContentEditable);
-      if (isTyping) return;
-
-      if (e.code === 'Space' || e.key === ' ') {
-        if (roomJoinStatus === 'joined' && selectedMovie) {
-          e.preventDefault();
-          if (!canControlPlayback()) return;
-          const newPlayState = !isPlaying;
-          setIsPlaying(newPlayState);
-          const payload = {
-            room_id: roomId,
-            user_id: currentUser?.uid,
-            playback_state: {
-              is_playing: !isPlaying,
-              current_time: currentTime
-            },
-          };
-          emitSafe('update_playback', payload, (resp) => {
-            if (resp && resp.error) {
-              console.warn('Playback failed:', resp.error);
-              setError(resp.error);
-            }
-          });
-        }
+    const onDisconnect = (reason) => {
+      if (reason !== 'io client disconnect') {
+        setReconnecting(true);
+        setStatus((s) => (s === 'joined' ? 'connecting' : s));
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
+    const onConnectError = async (err) => {
+      setReconnecting(true);
+      // Network/transport errors: socket.io keeps retrying on its own.
+      // 'session_invalid': the server rejected our JWT -> get a fresh one (rarely).
+      if (err?.message !== 'session_invalid') return;
+      const now = Date.now();
+      if (now - lastRefreshRef.current < TOKEN_REFRESH_COOLDOWN_MS) return;
+      lastRefreshRef.current = now;
+      try { await refreshBackendToken(); } catch { /* AuthContext handles sign-out */ }
     };
-  }, [roomJoinStatus, selectedMovie, canControlPlayback, isPlaying, currentTime, roomId, currentUser?.uid, emitSafe]);
-
-  // FIXED: Enhanced toggle play with proper validation
-  const togglePlay = () => {
-    if (!canControlPlayback()) {
-      console.warn('❌ [Theater] Cannot control playback:', {
-        roomJoinStatus,
-        hasUser: !!currentUser,
-        hasMovie: !!selectedMovie,
-        isHost
-      });
-      
-      if (roomJoinStatus !== 'joined') {
-        setError('You must join the room first before controlling playback.');
-      } else if (!selectedMovie) {
-        setError('Please select a movie first.');
-      } else if (!isHost) {
-        setError('Only the host can control playback.');
-      }
-      return;
-    }
-
-    const newPlayState = !isPlaying;
-    console.log('▶️ [Theater] Toggling playback:', { 
-      from: isPlaying, 
-      to: newPlayState,
-      currentTime 
-    });
-
-    // Optimistically update UI
-    setIsPlaying(newPlayState);
-    
-    // Send to server
-    const payload = {
-      room_id: roomId,
-      user_id: currentUser.uid,
-      playback_state: { is_playing: !isPlaying, current_time: currentTime }
+    const onUsers = (data) => setUsers(data.participants || []);
+    const onPlayback = ({ playback_state: ps }) => {
+      setIsPlaying(Boolean(ps.is_playing));
+      setSync(syncFrom(ps));
     };
-    console.log('[DEBUG] Emitting update_playback:', { ...payload, isHost });
-    emitSafe('update_playback', payload, (resp) => {
-      if (resp && resp.error) {
-        console.warn('Playback failed:', resp.error);
-        setError(resp.error);
-      }
-    });
-  };
-  
-  // Toggle mute
-  const toggleMute = () => {
-    setIsMuted(!isMuted);
-  };
-  
-  // Handle movie selection (host triggers backend update so everyone syncs)
-  const handleMovieSelect = async (movie) => {
-    try {
-      if (!isHost) {
-        setError('Only the host can change the movie.');
-        return;
-      }
-      console.log('🎬 [Theater] Movie selected:', movie);
-      // Expecting Google Drive movie from MovieBrowser: { id, name, ... }
-      if (!movie?.id) {
-        setError('Invalid movie selection.');
-        return;
-      }
-
-      if (movieBrowserMode === 'addToPlaylist') {
-        const playlist = await addPlaylistItem(
-          roomId,
-          { type: 'google_drive', video_id: movie.id, video_name: movie.name || '' },
-          backendToken
-        );
-        setRoom((prev) => ({ ...(prev || {}), playlist }));
-        setShowMovieBrowser(false);
-        return;
-      }
-
-      // Update backend, which will broadcast to all via socket and return updated room
-      const updatedRoom = await setRoomVideo(roomId, { video_id: movie.id, video_name: movie.name || '' }, backendToken);
-      setRoom(updatedRoom || room);
-      setSelectedMovie({ kind: 'drive', id: movie.id, name: movie.name || 'Google Drive Video' });
-      setShowMovieBrowser(false);
-      // Reset playback state locally
+    const onVideoChanged = ({ movie_source: ms, playback_state: ps }) => {
+      setRoom((prev) => ({ ...(prev || {}), movie_source: ms }));
       setIsPlaying(false);
-      setCurrentTime(0);
-    } catch (e) {
-      console.error('❌ [Theater] Failed to set room video:', e);
-      setError(e.message || 'Failed to set room video');
+      setSync(syncFrom(ps || { current_time: 0 }));
+      notify(`Now playing: ${ms?.video_name || 'a new video'}`, 'info');
+    };
+    const onPlaylist = ({ playlist }) => setRoom((prev) => ({ ...(prev || {}), playlist: playlist || [] }));
+    const onRoomUpdated = ({ room: patch }) => setRoom((prev) => ({ ...(prev || {}), ...patch }));
+    const onRoomClosed = ({ message }) => setFatal({ title: 'Room closed', message: message || 'The host has closed this room.' });
+    const onChat = (msg) => setMessages((prev) => [...prev.slice(-199), msg]);
+    const onReaction = (data) => {
+      setReaction({ emoji: data.reaction, key: Date.now() });
+      setTimeout(() => setReaction(null), 1800);
+    };
+    const onServerError = (err) => {
+      // Join problems are handled via the join ack; everything else is a toast.
+      if (['invalid_password', 'room_not_found', 'room_closed', 'room_full'].includes(err?.code)) return;
+      if (err?.code === 'not_in_room') { emitJoin(); return; }
+      notify(err?.message || 'Something went wrong.');
+    };
+
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
+    socket.on('room_joined', applyJoinedRoom);
+    socket.on('user_joined', onUsers);
+    socket.on('user_left', onUsers);
+    socket.on('playback_updated', onPlayback);
+    socket.on('video_changed', onVideoChanged);
+    socket.on('playlist_updated', onPlaylist);
+    socket.on('room_updated', onRoomUpdated);
+    socket.on('room_closed', onRoomClosed);
+    socket.on('new_chat_message', onChat);
+    socket.on('new_reaction', onReaction);
+    socket.on('error', onServerError);
+
+    if (socket.connected) onConnect();
+    else socket.connect();
+
+    return () => {
+      clearTimeout(joinTimer.current);
+      if (socket.connected) socket.emit('leave_room', { room_id: roomId });
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
+      socket.off('room_joined', applyJoinedRoom);
+      socket.off('user_joined', onUsers);
+      socket.off('user_left', onUsers);
+      socket.off('playback_updated', onPlayback);
+      socket.off('video_changed', onVideoChanged);
+      socket.off('playlist_updated', onPlaylist);
+      socket.off('room_updated', onRoomUpdated);
+      socket.off('room_closed', onRoomClosed);
+      socket.off('new_chat_message', onChat);
+      socket.off('new_reaction', onReaction);
+      socket.off('error', onServerError);
+    };
+    // Room fields are read through roomRef so room_updated (e.g. password change) doesn't re-join everyone.
+  }, [hasRoom, fatal, currentUser?.uid, roomId, emitJoin, applyJoinedRoom, notify, refreshBackendToken]);
+
+  // Disconnect when leaving the theater entirely.
+  useEffect(() => () => { socket.disconnect(); }, []);
+
+  // 3) Stream token for Drive videos (needed because <video> can't send headers).
+  const loadStreamToken = useCallback(async () => {
+    try {
+      setStreamToken(await getStreamToken(roomId, backendToken));
+    } catch (err) {
+      if (err.code === 'not_in_room') emitJoin();
+      else notify(err.message);
+    }
+  }, [roomId, backendToken, emitJoin, notify]);
+
+  useEffect(() => {
+    if (joined && driveVideoId && !streamToken) loadStreamToken();
+  }, [joined, driveVideoId, streamToken, loadStreamToken]);
+
+  const videoSrc = useMemo(() => {
+    if (driveVideoId) return streamToken ? getRoomStreamUrl(roomId, streamToken, driveVideoId) : null;
+    return directUrl || null;
+  }, [driveVideoId, directUrl, streamToken, roomId]);
+
+  // 4) Host controls → room.
+  const emitPlayback = useCallback((playing, time) => {
+    socket.emit('update_playback', {
+      room_id: roomId,
+      playback_state: { is_playing: playing, current_time: Math.max(0, Number(time) || 0) },
+    }, (ack) => {
+      if (ack?.error && ack.error !== 'rate_limited') notify(ack.error);
+    });
+  }, [roomId, notify]);
+
+  const handleHostAction = useCallback((playing, time) => {
+    setIsPlaying(playing);
+    emitPlayback(playing, time);
+  }, [emitPlayback]);
+
+  const togglePlay = () => {
+    if (!isHost || !joined || !videoSrc) return;
+    handleHostAction(!isPlaying, playerRef.current?.currentTime() || 0);
+  };
+
+  // Heartbeat keeps late/drifting viewers aligned with the host.
+  useEffect(() => {
+    if (!isHost || !joined || !isPlaying || !videoSrc) return undefined;
+    const id = setInterval(() => {
+      // Report what the host's video is really doing; if it is paused (e.g.
+      // autoplay blocked, buffering stall) don't tell viewers it's playing.
+      if (playerRef.current?.isPaused()) return;
+      emitPlayback(true, playerRef.current?.currentTime() || 0);
+    }, HEARTBEAT_MS);
+    return () => clearInterval(id);
+  }, [isHost, joined, isPlaying, videoSrc, emitPlayback]);
+
+  // Space toggles play/pause for the host.
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = e.target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'video' || e.target?.isContentEditable) return;
+      if (e.code === 'Space' && isHost && joined) {
+        e.preventDefault();
+        togglePlay();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  const handlePlayerFatal = useCallback((problem) => {
+    if (problem.code === 'room_closed') setFatal({ title: 'Room closed', message: problem.message });
+    else if (problem.code?.startsWith('stream_token')) setStreamToken(null); // fetch a fresh one
+  }, []);
+
+  // 5) Host video/playlist management.
+  const handleMovieSelect = async (movie) => {
+    const mode = browser;
+    setBrowser(null);
+    try {
+      if (mode === 'addToPlaylist') {
+        const playlist = await addPlaylistItem(roomId, { type: 'google_drive', video_id: movie.id, video_name: movie.name || '' }, backendToken);
+        setRoom((prev) => ({ ...prev, playlist }));
+        notify('Added to playlist.', 'success');
+      } else {
+        const updated = await setRoomVideo(roomId, { video_id: movie.id, video_name: movie.name || '' }, backendToken);
+        setRoom((prev) => ({ ...prev, ...updated }));
+        setIsPlaying(false);
+        setSync(syncFrom({ current_time: 0 }));
+      }
+    } catch (err) {
+      notify(err.message);
     }
   };
 
-  // Host opens the Movie Browser specifically to queue a video, not to
-  // change what's currently playing
-  const handleAddToPlaylist = () => {
-    if (!isHost) return;
-    setMovieBrowserMode('addToPlaylist');
-    setShowMovieBrowser(true);
+  const handlePlayItem = async (itemId) => {
+    try {
+      const updated = await playPlaylistItem(roomId, itemId, backendToken);
+      setRoom((prev) => ({ ...prev, ...updated }));
+      setIsPlaying(false);
+      setSync(syncFrom({ current_time: 0 }));
+    } catch (err) {
+      notify(err.message);
+    }
   };
 
-  const handleRemovePlaylistItem = async (itemId) => {
-    if (!isHost) return;
+  const handleRemoveItem = async (itemId) => {
     try {
       const playlist = await removePlaylistItem(roomId, itemId, backendToken);
-      setRoom((prev) => ({ ...(prev || {}), playlist }));
-    } catch (e) {
-      setError(e.message || 'Failed to remove playlist item');
+      setRoom((prev) => ({ ...prev, playlist }));
+    } catch (err) {
+      notify(err.message);
     }
   };
 
-  const handlePlayPlaylistItem = async (itemId) => {
-    if (!isHost) return;
+  const shareRoom = async () => {
+    const url = `${window.location.origin}/theater/${roomId}`;
     try {
-      const updatedRoom = await playPlaylistItem(roomId, itemId, backendToken);
-      setRoom(updatedRoom || room);
-      const ms = updatedRoom?.movie_source || {};
-      if (isGoogleDriveType(ms.type) && ms.video_id) {
-        setSelectedMovie({ kind: 'drive', id: ms.video_id, name: ms.video_name || 'Google Drive Video' });
-      } else if (isDirectLinkType(ms.type) && ms.value) {
-        setSelectedMovie({ kind: 'direct', url: ms.value, name: 'Direct Video' });
+      if (navigator.share) await navigator.share({ title: room?.name || 'CinemaSync room', text: 'Join my CinemaSync room', url });
+      else {
+        await navigator.clipboard.writeText(url);
+        notify(`Link copied. Room code: ${roomId}`, 'success');
       }
-      setIsPlaying(false);
-      setCurrentTime(0);
-    } catch (e) {
-      setError(e.message || 'Failed to play queued item');
+    } catch (err) {
+      if (err?.name !== 'AbortError') notify(`Copy this link to share: ${url}`, 'info');
     }
   };
-  
-  // Animation variants
-  const containerVariants = {
-    hidden: { opacity: 0 },
-    visible: { opacity: 1, transition: { duration: 0.5 } },
-    exit: { opacity: 0, transition: { duration: 0.3 } },
-  };
-  
-  const reactionVariants = {
-    hidden: { opacity: 0, scale: 0, y: 20 },
-    visible: { opacity: 1, scale: 1, y: 0, transition: { type: 'spring', stiffness: 300, damping: 15 } },
-    exit: { opacity: 0, scale: 0, transition: { duration: 0.2 } },
+
+  const submitPassword = () => {
+    passwordRef.current = password.trim();
+    if (!passwordRef.current) {
+      setPasswordError('Please enter the room password.');
+      return;
+    }
+    setPasswordError('');
+    if (socket.connected) emitJoin();
+    else socket.connect();
   };
 
-  // Loading state
-  if (loading) {
+  // ------------------------------------------------------------------ render
+
+  if (fatal) {
     return (
-      <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '90vh' }}>
-        <CircularProgress />
+      <Container maxWidth="sm" sx={{ mt: 8 }}>
+        <Alert severity="error" variant="outlined" sx={{ mb: 3 }}>
+          <Typography variant="h6" component="h1" gutterBottom>{fatal.title}</Typography>
+          {fatal.message}
+        </Alert>
+        <Box sx={{ display: 'flex', gap: 2 }}>
+          {fatal.retry && <Button variant="contained" onClick={() => window.location.reload()}>Try again</Button>}
+          <Button variant="outlined" onClick={() => navigate('/my-rooms')}>Go to My Rooms</Button>
+        </Box>
+      </Container>
+    );
+  }
+
+  if (status === 'loading' || !room) {
+    return (
+      <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '80vh' }}>
+        <CircularProgress aria-label="Loading room" />
       </Box>
     );
   }
 
-  // Error state
-  if (error) {
-    return (
-      <Container sx={{ mt: 4 }}>
-        <Alert severity="error" action={
-          <Button color="inherit" size="small" onClick={() => window.location.reload()}>
-            Reload
-          </Button>
-        }>
-          {error}
-        </Alert>
-      </Container>
-    );
-  }
+  const statusLabel = reconnecting ? 'Reconnecting…' : joined ? 'Connected' : status === 'needs_password' ? 'Password required' : 'Joining…';
 
-  // Private room gate - show status plus password dialog when required
-  if (room && (room.is_private || room.password) && roomJoinStatus !== 'joined') {
-    return (
-      <>
-        <Container sx={{ mt: 4 }}>
-          <Alert severity="info" sx={{ mb: 2 }}>
-            This room is private. {roomJoinStatus === 'joining' ? 'Joining...' : 'Enter the password to join.'}
-          </Alert>
-          {roomJoinStatus === 'joining' && (
-            <Box sx={{ display: 'flex', alignItems: 'center', mt: 2 }}>
-              <CircularProgress size={20} sx={{ mr: 1 }} />
-              <Typography>Joining room...</Typography>
-            </Box>
-          )}
-        </Container>
-
-        {/* Private Room Password Dialog */}
-        <Dialog
-          open={showPasswordDialog}
-          onClose={() => setShowPasswordDialog(false)}
-        >
-          <DialogTitle>Enter Room Password</DialogTitle>
-          <DialogContent>
-            {joinError && (
-              <Alert severity="error" sx={{ mb: 2 }}>
-                {joinError}
-              </Alert>
-            )}
-            <TextField
-              autoFocus
-              margin="dense"
-              label="Password"
-              type="password"
-              fullWidth
-              value={passwordInput}
-              onChange={(e) => {
-                setPasswordInput(e.target.value);
-                passwordRef.current = e.target.value;
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  setJoinError('');
-                  attemptJoin();
-                }
-              }}
-              disabled={roomJoinStatus === 'joining'}
-            />
-          </DialogContent>
-          <DialogActions>
-            <Button onClick={() => setShowPasswordDialog(false)}>Cancel</Button>
-            <Button
-              variant="contained"
-              onClick={() => {
-                setJoinError('');
-                attemptJoin();
-              }}
-              disabled={roomJoinStatus === 'joining'}
-            >
-              {roomJoinStatus === 'joining' ? 'Joining...' : 'Join'}
-            </Button>
-          </DialogActions>
-        </Dialog>
-      </>
-    );
-  }
-
-  // Main theater interface
   return (
-    <motion.div
-      variants={containerVariants}
-      initial="hidden"
-      animate="visible"
-      exit="exit"
-    >
-      <Container maxWidth="xl" sx={{ height: '100%' }}>
-        {/* Room Status Indicator */}
-        <Box sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 1 }}>
-          <Box
-            sx={{
-              width: 8,
-              height: 8,
-              borderRadius: '50%',
-              backgroundColor: roomJoinStatus === 'joined' ? 'success.main' : 'warning.main'
-            }}
-          />
-          <Typography variant="caption" color="text.secondary">
-            {roomJoinStatus === 'joined' ? 'Connected to room' : 'Connecting...'}
-            {isHost && ' • Host'}
-          </Typography>
-        </Box>
+    <Container maxWidth="xl" sx={{ py: 2 }}>
+      <Box sx={{ mb: 1, display: 'flex', alignItems: 'center', gap: 1 }} aria-live="polite">
+        <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: joined && !reconnecting ? 'success.main' : 'warning.main' }} />
+        <Typography variant="caption" color="text.secondary">
+          {statusLabel}{isHost ? ' • You are the host' : ''} • Room code <strong>{roomId}</strong>
+        </Typography>
+      </Box>
 
-        <Grid container spacing={2} sx={{ height: '100%' }}>
-          {/* Main Theater Area */}
-          <Grid item xs={12} md={showChat ? 8 : 12} lg={showChat ? 9 : 12}>
-            <Paper 
-              elevation={6} 
-              sx={{ 
-                height: '100%',
-                overflow: 'hidden',
-                borderRadius: '12px',
-                position: 'relative',
-                background: 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)',
-                transition: theme.transitions.create(['width'], {
-                  easing: theme.transitions.easing.sharp,
-                  duration: theme.transitions.duration.leavingScreen,
-                }),
-              }}
-            >
-              {/* Theater Header */}
-              <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Typography variant="h5" component="h1" noWrap>
-                  {room?.name || `Room: ${roomId}`}
-                </Typography>
-                <Box sx={{ display: 'flex', gap: 1 }}>
-                  <Tooltip title="Users">
-                    <IconButton color="primary" onClick={() => setShowUserList(!showUserList)}>
-                      <PeopleAlt />
-                    </IconButton>
-                  </Tooltip>
-                  {isMobile && (
-                    <Tooltip title="Chat">
-                      <IconButton color="primary" onClick={() => setShowChat(!showChat)}>
-                        <ChatIcon />
-                      </IconButton>
-                    </Tooltip>
-                  )}
-                  <Tooltip title="Share room link">
-                    <IconButton color="primary" onClick={shareRoomLink}>
-                      <ShareIcon />
-                    </IconButton>
-                  </Tooltip>
-                  <Tooltip title="Settings">
-                    <IconButton color="primary">
-                      <Settings />
-                    </IconButton>
-                  </Tooltip>
-                </Box>
+      <Grid container spacing={2}>
+        <Grid item xs={12} md={showChat && joined ? 8 : 12} lg={showChat && joined ? 9 : 12}>
+          <Paper elevation={6} sx={{ overflow: 'hidden', borderRadius: 3, background: 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)' }}>
+            <Box sx={{ p: 2, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 1 }}>
+              <Box sx={{ minWidth: 0 }}>
+                <Typography variant="h5" component="h1" noWrap>{room.name}</Typography>
+                {source.video_name && <Typography variant="body2" color="text.secondary" noWrap>{source.video_name}</Typography>}
               </Box>
-              
-              {/* Video Player */}
-              <Box 
-                sx={{ 
-                  position: 'relative',
-                  width: '100%',
-                  height: 'calc(100% - 130px)',
-                  backgroundColor: '#000',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                {selectedMovie ? (
-                  <VideoPlayer
-                    ref={videoRef}
-                    isPlaying={isPlaying}
-                    isMuted={isMuted}
-                    fileId={
-                      selectedMovie?.kind
-                        ? (selectedMovie.kind === 'drive' ? selectedMovie.id : null)
-                        : (selectedMovie?.id || null)
-                    }
-                    src={
-                      selectedMovie?.kind
-                        ? (selectedMovie.kind === 'drive'
-                            ? getUserDriveStreamUrl(selectedMovie.id, currentUser?.uid)
-                            : selectedMovie.kind === 'youtube'
-                              ? `https://www.youtube.com/embed/${selectedMovie.id}`
-                              : selectedMovie.url)
-                        : (selectedMovie?.id
-                            ? getUserDriveStreamUrl(selectedMovie.id, currentUser?.uid)
-                            : null)
-                    }
-                    currentTime={currentTime}
-                    onTimeUpdate={setCurrentTime}
-                  />
-                ) : (
-                  <Box 
-                    sx={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      height: '100%',
-                      width: '100%',
-                      backgroundColor: 'rgba(0, 0, 0, 0.8)',
-                    }}
-                  >
-                    <Movie sx={{ fontSize: 80, opacity: 0.3, mb: 2 }} />
-                    <Typography variant="h6" color="text.secondary" sx={{ mb: 2 }}>
-                      No movie selected
-                    </Typography>
-                    {isHost && !hasPresetDrive && !hasPresetDirect && (
-                      <Button
-                        variant="contained"
-                        color="primary"
-                        onClick={() => { setMovieBrowserMode('change'); setShowMovieBrowser(true); }}
-                        disabled={roomJoinStatus !== 'joined'}
-                      >
-                        Browse Movies
-                      </Button>
-                    )}
-                  </Box>
+              <Box sx={{ display: 'flex', gap: 1 }}>
+                <Tooltip title="Viewers & playlist"><IconButton color="primary" onClick={() => setShowUsers(true)} aria-label="Viewers and playlist"><PeopleAlt /></IconButton></Tooltip>
+                {joined && <Tooltip title={showChat ? 'Hide chat' : 'Show chat'}><IconButton color="primary" onClick={() => setShowChat((v) => !v)} aria-label="Toggle chat"><ChatIcon /></IconButton></Tooltip>}
+                <Tooltip title="Share room link"><IconButton color="primary" onClick={shareRoom} aria-label="Share room link"><ShareIcon /></IconButton></Tooltip>
+              </Box>
+            </Box>
+
+            <Box sx={{ position: 'relative', width: '100%', aspectRatio: '16 / 9', maxHeight: '72vh', bgcolor: '#000' }}>
+              {videoSrc ? (
+                <VideoPlayer
+                  ref={playerRef}
+                  src={videoSrc}
+                  isHost={isHost}
+                  isPlaying={isPlaying}
+                  isMuted={isMuted}
+                  sync={sync}
+                  onHostAction={handleHostAction}
+                  onFatalError={handlePlayerFatal}
+                />
+              ) : (
+                <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2, textAlign: 'center', p: 2 }}>
+                  {driveVideoId ? (
+                    <><CircularProgress /><Typography color="text.secondary">Preparing video…</Typography></>
+                  ) : (
+                    <>
+                      <Movie sx={{ fontSize: 72, opacity: 0.3 }} />
+                      <Typography variant="h6" color="text.secondary">
+                        {isHost ? 'Choose a movie to start the show' : 'Waiting for the host to pick a movie…'}
+                      </Typography>
+                      {isHost && <Button variant="contained" onClick={() => setBrowser('change')} disabled={!joined}>Browse my Google Drive</Button>}
+                    </>
+                  )}
+                </Box>
+              )}
+
+              <AnimatePresence>
+                {reaction && (
+                  <motion.div key={reaction.key} initial={{ opacity: 0, scale: 0, y: 20 }} animate={{ opacity: 1, scale: 1, y: 0 }} exit={{ opacity: 0, scale: 0 }}
+                    style={{ position: 'absolute', top: '40%', left: '50%', transform: 'translate(-50%, -50%)', fontSize: '4rem', zIndex: 10, pointerEvents: 'none' }}>
+                    {reaction.emoji}
+                  </motion.div>
                 )}
-                
-                {/* Floating Reaction */}
-                <AnimatePresence>
-                  {showReaction && (
-                    <motion.div
-                      variants={reactionVariants}
-                      initial="hidden"
-                      animate="visible"
-                      exit="exit"
-                      style={{
-                        position: 'absolute',
-                        fontSize: '4rem',
-                        zIndex: 10,
-                      }}
-                    >
-                      {reaction}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
+              </AnimatePresence>
+            </Box>
+
+            <Box sx={{ p: 1.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1, bgcolor: 'rgba(0,0,0,0.45)' }}>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                <Tooltip title={isHost ? (isPlaying ? 'Pause for everyone' : 'Play for everyone') : 'Only the host controls playback'}>
+                  <span>
+                    <IconButton onClick={togglePlay} color="primary" disabled={!isHost || !joined || !videoSrc} aria-label={isPlaying ? 'Pause' : 'Play'}>
+                      {isPlaying ? <Pause /> : <PlayArrow />}
+                    </IconButton>
+                  </span>
+                </Tooltip>
+                <Tooltip title={isMuted ? 'Unmute' : 'Mute'}>
+                  <span><IconButton onClick={() => setIsMuted((m) => !m)} color="primary" disabled={!videoSrc} aria-label={isMuted ? 'Unmute' : 'Mute'}>{isMuted ? <VolumeOff /> : <VolumeUp />}</IconButton></span>
+                </Tooltip>
+                <Tooltip title="Fullscreen">
+                  <span><IconButton onClick={() => playerRef.current?.toggleFullscreen()} color="primary" disabled={!videoSrc} aria-label="Fullscreen"><Fullscreen /></IconButton></span>
+                </Tooltip>
+                {isHost && (
+                  <Button variant="outlined" size="small" startIcon={<Movie />} onClick={() => setBrowser('change')} disabled={!joined} sx={{ ml: 1 }}>
+                    {videoSrc ? 'Change movie' : 'Select movie'}
+                  </Button>
+                )}
               </Box>
-              
-              {/* Video Controls */}
-              <Box 
-                sx={{ 
-                  p: 2,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  backgroundColor: 'rgba(0, 0, 0, 0.5)',
-                }}
-              >
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-                  {/* FIXED: Wrapped disabled button with span for tooltip */}
-                  <Tooltip title={canControlPlayback() ? (isPlaying ? 'Pause' : 'Play') : isHost ? 'Select a movie first' : 'Only host can control playback'}>
-                    <span>
-                      <IconButton 
-                        onClick={togglePlay} 
-                        color="primary" 
-                        disabled={!canControlPlayback()}
-                      >
-                        {isPlaying ? <Pause /> : <PlayArrow />}
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title={isMuted ? 'Unmute' : 'Mute'}>
-                    <span>
-                      <IconButton onClick={toggleMute} color="primary" disabled={!selectedMovie}>
-                        {isMuted ? <VolumeMute /> : <VolumeUp />}
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="Next">
-                    <span>
-                      <IconButton color="primary" disabled={!selectedMovie}>
-                        <SkipNext />
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  {isHost && !(selectedMovie?.kind === 'direct' || isDirectLinkType(room?.movie_source?.type)) && (
-                    <Button
-                      variant="outlined"
-                      size="small"
-                      startIcon={<Movie />}
-                      onClick={() => { setMovieBrowserMode('change'); setShowMovieBrowser(true); }}
-                      sx={{ ml: 2 }}
-                      disabled={roomJoinStatus !== 'joined'}
-                    >
-                      {selectedMovie ? 'Change Movie' : 'Select Movie'}
-                    </Button>
-                  )}
+              {room.enable_reactions !== false && (
+                <Box sx={{ display: 'flex', gap: 0.5 }}>
+                  {REACTIONS.map((emoji) => (
+                    <IconButton key={emoji} size="small" disabled={!joined} aria-label={`React ${emoji}`}
+                      onClick={() => socket.emit('reaction', { room_id: roomId, reaction: emoji })}>
+                      <span style={{ fontSize: '1.25rem', lineHeight: 1 }}>{emoji}</span>
+                    </IconButton>
+                  ))}
                 </Box>
-                
-                <Box sx={{ display: 'flex', gap: 2 }}>
-                  <Tooltip title="😀">
-                    <span>
-                      <IconButton 
-                        onClick={() => showReactionBubble('😀')} 
-                        size="small"
-                        disabled={roomJoinStatus !== 'joined'}
-                      >
-                        <Typography variant="h6">😀</Typography>
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="👍">
-                    <span>
-                      <IconButton 
-                        onClick={() => showReactionBubble('👍')} 
-                        size="small"
-                        disabled={roomJoinStatus !== 'joined'}
-                      >
-                        <Typography variant="h6">👍</Typography>
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="❤️">
-                    <span>
-                      <IconButton 
-                        onClick={() => showReactionBubble('❤️')} 
-                        size="small"
-                        disabled={roomJoinStatus !== 'joined'}
-                      >
-                        <Typography variant="h6">❤️</Typography>
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                  <Tooltip title="Fullscreen">
-                    <span>
-                      <IconButton
-                        color="primary"
-                        disabled={!selectedMovie}
-                        onClick={() => {
-                          try {
-                            const api = videoRef?.current;
-                            if (!api) return;
-                            if (api.isFullscreen()) {
-                              api.exitFullscreen();
-                            } else {
-                              api.enterFullscreen();
-                            }
-                          } catch (e) {
-                            console.warn('Fullscreen toggle failed:', e);
-                          }
-                        }}
-                      >
-                        <Fullscreen />
-                      </IconButton>
-                    </span>
-                  </Tooltip>
-                </Box>
-              </Box>
+              )}
+            </Box>
+          </Paper>
+        </Grid>
+
+        {showChat && joined && (
+          <Grid item xs={12} md={4} lg={3}>
+            <Paper elevation={6} sx={{ height: { xs: 420, md: '100%' }, minHeight: 420, borderRadius: 3, overflow: 'hidden', background: 'rgba(30, 41, 59, 0.85)' }}>
+              {room.enable_chat === false ? (
+                <Box sx={{ p: 3 }}><Typography color="text.secondary">Chat is turned off in this room.</Typography></Box>
+              ) : (
+                <ChatPanel users={users} roomId={roomId} messages={messages} />
+              )}
             </Paper>
           </Grid>
-          
-          {/* Chat Panel */}
-          {showChat && room && roomJoinStatus === 'joined' && (
-            <Grid item xs={12} md={4} lg={3}>
-              <motion.div
-                initial={{ opacity: 0, x: 50 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 50 }}
-                transition={{ duration: 0.3 }}
-              >
-                <Paper 
-                  elevation={6} 
-                  sx={{ 
-                    height: '100%', 
-                    borderRadius: '12px',
-                    overflow: 'hidden',
-                    background: 'rgba(30, 41, 59, 0.8)',
-                    backdropFilter: 'blur(10px)',
-                  }}
-                >
-                  <ChatPanel 
-                    users={users} 
-                    roomId={roomId} 
-                    messages={messages} 
-                    setMessages={setMessages} 
-                  />
-                </Paper>
-              </motion.div>
-            </Grid>
-          )}
-        </Grid>
-        
-        {/* Mobile Chat Toggle Button */}
-        {isMobile && roomJoinStatus === 'joined' && (
-          <Zoom in={!showChat}>
-            <Fab 
-              color="primary" 
-              aria-label="chat"
-              onClick={() => setShowChat(true)}
-              sx={{ position: 'fixed', bottom: 16, right: 16 }}
-            >
-              <ChatIcon />
-            </Fab>
-          </Zoom>
         )}
-      </Container>
-      
-      {/* Users drawer */}
-      <Drawer
-        anchor="right"
-        open={showUserList}
-        onClose={() => setShowUserList(false)}
-        PaperProps={{
-          sx: {
-            width: 300,
-            background: 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)',
-            p: 2,
-          }
-        }}
-      >
+      </Grid>
+
+      {isMobile && joined && !showChat && (
+        <Fab color="primary" aria-label="Open chat" onClick={() => setShowChat(true)} sx={{ position: 'fixed', bottom: 16, right: 16 }}>
+          <ChatIcon />
+        </Fab>
+      )}
+
+      <Drawer anchor="right" open={showUsers} onClose={() => setShowUsers(false)}
+        PaperProps={{ sx: { width: 320, maxWidth: '100vw', p: 2, background: 'linear-gradient(135deg, #0F172A 0%, #1E293B 100%)' } }}>
         <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', mb: 2 }}>
-          <Typography variant="h6">Viewers ({users.length})</Typography>
-          <IconButton onClick={() => setShowUserList(false)}>
-            <Close />
-          </IconButton>
+          <Typography variant="h6">Watching now ({users.length})</Typography>
+          <IconButton onClick={() => setShowUsers(false)} aria-label="Close"><Close /></IconButton>
         </Box>
         <UserList users={users} currentUserId={currentUser?.uid} />
-        
         <Typography variant="h6" sx={{ mt: 4, mb: 2 }}>Playlist</Typography>
-        <PlaylistPanel
-          playlist={room?.playlist || []}
-          isHost={isHost}
-          onAdd={handleAddToPlaylist}
-          onPlay={handlePlayPlaylistItem}
-          onRemove={handleRemovePlaylistItem}
-        />
+        <PlaylistPanel playlist={room.playlist || []} isHost={isHost}
+          onAdd={() => setBrowser('addToPlaylist')} onPlay={handlePlayItem} onRemove={handleRemoveItem} />
       </Drawer>
-      
-      {/* Movie Browser Dialog */}
-      <Dialog 
-        open={showMovieBrowser} 
-        onClose={() => setShowMovieBrowser(false)}
-        fullWidth
-        maxWidth="lg"
-      >
-        <DialogTitle>
-          <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <Typography variant="h6">
-              {movieBrowserMode === 'addToPlaylist' ? 'Add a Video to the Playlist' : 'Select a Movie'}
-            </Typography>
-            <IconButton onClick={() => setShowMovieBrowser(false)}>
-              <Close />
-            </IconButton>
-          </Box>
+
+      <Dialog open={Boolean(browser)} onClose={() => setBrowser(null)} fullWidth maxWidth="md">
+        <DialogTitle sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          {browser === 'addToPlaylist' ? 'Add a video to the playlist' : 'Choose a movie from your Google Drive'}
+          <IconButton onClick={() => setBrowser(null)} aria-label="Close"><Close /></IconButton>
         </DialogTitle>
-        <DialogContent>
-          <MovieBrowser onSelectMovie={handleMovieSelect} roomId={roomId} mode={movieBrowserMode} />
+        <DialogContent dividers>
+          {browser && <MovieBrowser onSelectMovie={handleMovieSelect} mode={browser} returnTo={`/theater/${roomId}`} />}
         </DialogContent>
       </Dialog>
 
-      {/* Private Room Password Dialog */}
-      <Dialog
-        open={showPasswordDialog}
-        onClose={() => setShowPasswordDialog(false)}
-      >
-        <DialogTitle>Enter Room Password</DialogTitle>
+      <Dialog open={status === 'needs_password'} onClose={() => navigate('/')} aria-labelledby="pw-title">
+        <DialogTitle id="pw-title">This room is password protected</DialogTitle>
         <DialogContent>
-          {joinError && (
-            <Alert severity="error" sx={{ mb: 2 }}>
-              {joinError}
-            </Alert>
-          )}
-          <TextField
-            autoFocus
-            margin="dense"
-            label="Password"
-            type="password"
-            fullWidth
-            value={passwordInput}
-            onChange={(e) => { 
-              setPasswordInput(e.target.value); 
-              passwordRef.current = e.target.value; 
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                setJoinError('');
-                attemptJoin();
-              }
-            }}
-            disabled={roomJoinStatus === 'joining'}
-          />
+          {passwordError && <Alert severity="error" sx={{ mb: 2 }}>{passwordError}</Alert>}
+          <TextField autoFocus margin="dense" label="Room password" type="password" fullWidth value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submitPassword(); } }} />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setShowPasswordDialog(false)}>Cancel</Button>
-          <Button
-            variant="contained"
-            onClick={() => {
-              setJoinError('');
-              attemptJoin();
-            }}
-            disabled={roomJoinStatus === 'joining'}
-          >
-            {roomJoinStatus === 'joining' ? 'Joining...' : 'Join'}
-          </Button>
+          <Button onClick={() => navigate('/')}>Cancel</Button>
+          <Button variant="contained" onClick={submitPassword}>Join</Button>
         </DialogActions>
       </Dialog>
-      <Snackbar
-        open={shareOpen}
-        autoHideDuration={2000}
-        onClose={() => setShareOpen(false)}
-        message={shareMsg}
-        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}
-      />
-    </motion.div>
+
+      <Snackbar key={toast?.key} open={Boolean(toast)} autoHideDuration={5000} onClose={() => setToast(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'center' }}>
+        {toast ? <Alert severity={toast.severity} onClose={() => setToast(null)} variant="filled">{toast.message}</Alert> : undefined}
+      </Snackbar>
+    </Container>
   );
 };
 
-export default Theater;
+// Remount per room so password, chat and player state never leak between rooms.
+const TheaterRoute = () => {
+  const { roomId } = useParams();
+  return <Theater key={(roomId || '').toUpperCase()} />;
+};
+
+export default TheaterRoute;

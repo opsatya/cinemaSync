@@ -1,226 +1,174 @@
-from flask import Blueprint, request, jsonify, redirect, g
+import hmac
+import logging
 import os
-import jwt
-from urllib.parse import urlencode
-from google_auth_oauthlib.flow import Flow
-from app.models import UserToken
-from app.auth_middleware import token_required
-from datetime import datetime
+import secrets
+from urllib.parse import urlencode, urlparse
 
+import jwt
+from flask import Blueprint, g, jsonify, redirect, request
+from google_auth_oauthlib.flow import Flow
+
+from app.auth_middleware import decode_token, encode_token, token_required
+from app.config import settings
+from app.drive_service import DRIVE_SCOPES, drive_service
+from app.errors import ApiError
+from app.models import UserToken
+
+# Google may return a superset of scopes (include_granted_scopes); without this
+# oauthlib raises "Scope has changed" and the whole callback fails.
+os.environ.setdefault('OAUTHLIB_RELAX_TOKEN_SCOPE', '1')
+
+log = logging.getLogger(__name__)
 google_bp = Blueprint('google_oauth', __name__, url_prefix='/api/google')
 
-JWT_SECRET = os.getenv('JWT_SECRET', 'your-secret-key')
+SCOPES = list(DRIVE_SCOPES)
+STATE_PURPOSE = 'google_oauth'
+# Binds the OAuth round-trip to the browser that started it, so someone can't
+# send a victim their own consent link and capture the victim's Drive tokens.
+NONCE_COOKIE = 'cs_oauth_nonce'
+NONCE_COOKIE_PATH = '/api/google/auth'
 
-GOOGLE_CLIENT_ID = os.getenv('GOOGLE_CLIENT_ID')
-GOOGLE_CLIENT_SECRET = os.getenv('GOOGLE_CLIENT_SECRET')
-GOOGLE_PROJECT_ID = os.getenv('GOOGLE_PROJECT_ID') # e.g., 'cinemasync'
-GOOGLE_REDIRECT_URI = os.getenv('GOOGLE_REDIRECT_URI')
-
-# Use standard OpenID Connect scopes for email and profile, plus the Drive scope.
-# This is a more modern and less ambiguous way to request user information.
-SCOPES = [
-    'https://www.googleapis.com/auth/userinfo.profile',
-    'https://www.googleapis.com/auth/userinfo.email',
-    'https://www.googleapis.com/auth/drive.readonly',
-    'https://www.googleapis.com/auth/drive.file',
-    'openid'
-]
 
 def _build_flow():
-    required_vars = {
-        'GOOGLE_CLIENT_ID': GOOGLE_CLIENT_ID,
-        'GOOGLE_CLIENT_SECRET': GOOGLE_CLIENT_SECRET,
-        'GOOGLE_PROJECT_ID': GOOGLE_PROJECT_ID,
-        'GOOGLE_REDIRECT_URI': GOOGLE_REDIRECT_URI
-    }
-    missing_vars = [key for key, value in required_vars.items() if not value]
-    if missing_vars:
-        raise RuntimeError(f"Missing Google OAuth env vars: {', '.join(missing_vars)}")
-
+    missing = settings.google_oauth_missing()
+    if missing:
+        raise ApiError('Google Drive is not configured on the server. Please contact the administrator.',
+                       503, 'drive_not_configured')
     flow = Flow.from_client_config(
-        {
-            'web': {
-                'client_id': GOOGLE_CLIENT_ID,
-                'project_id': GOOGLE_PROJECT_ID,
-                'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
-                'token_uri': 'https://oauth2.googleapis.com/token',
-                'client_secret': GOOGLE_CLIENT_SECRET,
-            }
-        },
-        scopes=SCOPES
+        {'web': {
+            'client_id': settings.GOOGLE_CLIENT_ID,
+            'client_secret': settings.GOOGLE_CLIENT_SECRET,
+            'project_id': settings.GOOGLE_PROJECT_ID or '',
+            'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
+            'token_uri': 'https://oauth2.googleapis.com/token',
+        }},
+        scopes=SCOPES,
     )
-    flow.redirect_uri = GOOGLE_REDIRECT_URI
+    flow.redirect_uri = settings.GOOGLE_REDIRECT_URI
     return flow
 
-def _extract_user_id_from_state(state_value: str):
-    """State must be a validly signed JWT minted by this backend. There is no
-    fallback to unsigned parsing — accepting an unsigned/attacker-supplied
-    state here would let anyone bind arbitrary OAuth tokens to any user_id."""
+
+def _safe_return_path(value):
+    """Only same-site relative paths, so the callback can't become an open redirect."""
+    if value and value.startswith('/') and not value.startswith('//') and '\\' not in value:
+        return value[:300]
+    return None
+
+
+def _frontend_url(path=None, **params):
+    base = settings.OAUTH_SUCCESS_REDIRECT or '/'
+    if path:
+        parsed = urlparse(base)
+        origin = f'{parsed.scheme}://{parsed.netloc}' if parsed.netloc else ''
+        base = settings.FRONTEND_URL + path if settings.FRONTEND_URL else origin + path
+    sep = '&' if '?' in base else '?'
+    return f'{base}{sep}{urlencode(params)}' if params else base
+
+
+def _extract_user_id_from_state(state_value):
+    """Returns (user_id, return_path); user_id is None unless `state` is a
+    valid, unexpired token this backend minted for the OAuth flow."""
     if not state_value:
-        return None
+        return None, None
     try:
-        data = jwt.decode(state_value, JWT_SECRET, algorithms=['HS256'])
-        return data.get('user_id')
-    except Exception:
-        return None
+        data = decode_token(state_value, purpose=STATE_PURPOSE)
+        return data.get('user_id'), _safe_return_path(data.get('return_to'))
+    except jwt.InvalidTokenError:
+        return None, None
+
+
+@google_bp.route('/health', methods=['GET'])
+def health():
+    """Lets the UI decide whether to offer 'Connect Google Drive'. No secrets."""
+    missing = settings.google_oauth_missing()
+    return jsonify({'success': True, 'env_ok': not missing, 'missing': missing})
+
 
 @google_bp.route('/auth/url', methods=['GET'])
 @token_required
 def get_auth_url():
+    flow = _build_flow()
+    nonce = secrets.token_urlsafe(24)
+    state = encode_token(
+        {'user_id': g.current_user_id, 'nonce': nonce,
+         'return_to': _safe_return_path(request.args.get('return_to'))},
+        settings.OAUTH_STATE_EXPIRES_MIN, purpose=STATE_PURPOSE,
+    )
+    url, _ = flow.authorization_url(access_type='offline', include_granted_scopes='true',
+                                    prompt='consent', state=state)
+    resp = jsonify({'success': True, 'auth_url': url})
+    resp.set_cookie(NONCE_COOKIE, nonce, max_age=settings.OAUTH_STATE_EXPIRES_MIN * 60,
+                    path=NONCE_COOKIE_PATH, httponly=True, samesite='Lax', secure=request.is_secure)
+    return resp
+
+
+def _nonce_matches(state_value, cookie_value):
     try:
-        flow = _build_flow()
+        expected = decode_token(state_value, purpose=STATE_PURPOSE).get('nonce')
+    except jwt.InvalidTokenError:
+        return False
+    return bool(expected and cookie_value) and hmac.compare_digest(str(expected), str(cookie_value))
 
-        # State is always the caller's own verified backend JWT (from
-        # token_required) — never a client-supplied value — so the callback
-        # can only ever bind tokens to the user who actually authenticated.
-        state = request.headers.get('Authorization', '').split(' ', 1)[1]
-
-        authorization_url, _ = flow.authorization_url(
-            access_type='offline',
-            include_granted_scopes='true',
-            prompt='consent',
-            state=state
-        )
-
-        return jsonify({'success': True, 'auth_url': authorization_url})
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
 
 @google_bp.route('/tokens/status', methods=['GET'])
 @token_required
 def tokens_status():
-    """Returns whether the current user has stored Google tokens."""
-    try:
-        user_id = getattr(g, 'current_user_id', None)
-        print(f"🔍 TOKENS STATUS: user_id={user_id}")
-        if not user_id:
-            return jsonify({'success': False, 'message': 'Missing user id'}), 401
-        tokens = UserToken.get_tokens(user_id, 'google') or {}
-        print(f"   Tokens found: {bool(tokens)}")
-        if tokens:
-            print(f"   Token keys: {list(tokens.keys())}")
-            print(f"   Has access_token: {bool(tokens.get('access_token'))}")
-            print(f"   Has refresh_token: {bool(tokens.get('refresh_token'))}")
-        has_tokens = bool(tokens.get('access_token') or tokens.get('refresh_token'))
-        return jsonify({
-            'success': True, 
-            'connected': has_tokens,
-            'debug': {
-                'user_id': user_id,
-                'tokens_found': bool(tokens),
-                'token_keys': list(tokens.keys()) if tokens else [],
-                'has_access_token': bool(tokens.get('access_token')) if tokens else False,
-                'has_refresh_token': bool(tokens.get('refresh_token')) if tokens else False
-            }
-        })
-    except Exception as e:
-        print(f"❌ TOKENS STATUS ERROR: {e}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+    return jsonify({'success': True, 'connected': UserToken.is_connected(g.current_user_id)})
+
 
 @google_bp.route('/auth/callback', methods=['GET'])
 def auth_callback():
-    try:
-        print(f"🔐 OAUTH CALLBACK: Starting callback handling")
-        code = request.args.get('code')
-        state_value = request.args.get('state')
-        print(f"   Code received: {'***' if code else 'MISSING'}")
-        print(f"   State received: {state_value}")
-        if not code:
-            print("   ❌ Missing code - returning 400")
-            return jsonify({'success': False, 'message': 'Missing code'}), 400
+    """Google redirects the browser here. Always send the browser back to the
+    app with ?drive=connected or ?drive=error&drive_error=<code>, never a raw
+    JSON error page."""
+    state_value = request.args.get('state')
+    user_id, return_path = _extract_user_id_from_state(state_value)
 
-        print("   Building flow...")
+    def done(url):
+        resp = redirect(url)
+        resp.delete_cookie(NONCE_COOKIE, path=NONCE_COOKIE_PATH)
+        return resp
+
+    def fail(code):
+        log.info('Google OAuth callback failed: %s', code)
+        return done(_frontend_url(return_path, drive='error', drive_error=code))
+
+    if request.args.get('error'):
+        return fail('access_denied' if request.args.get('error') == 'access_denied' else 'google_error')
+    if not user_id or not _nonce_matches(state_value, request.cookies.get(NONCE_COOKIE)):
+        return fail('state_invalid')
+    code = request.args.get('code')
+    if not code:
+        return fail('missing_code')
+
+    try:
         flow = _build_flow()
-        print("   Fetching token from code...")
         flow.fetch_token(code=code)
-        creds = flow.credentials
-        print(f"   Token fetch successful - access_token: {'***' if creds.token else 'MISSING'}")
-        print(f"   Refresh token: {'***' if getattr(creds, 'refresh_token', None) else 'MISSING'}")
-
-        # Determine user
-        print(f"   Extracting user_id from state: {state_value}")
-        user_id = _extract_user_id_from_state(state_value)
-        print(f"   Final user_id: {user_id}")
-        if not user_id:
-            print("   ❌ Unable to determine user_id - returning 400")
-            # For debugging, show what we received
-            print(f"   Debug - All query params: {dict(request.args)}")
-            print(f"   Debug - State value: {state_value}")
-            return jsonify({
-                'success': False, 
-                'message': 'Unable to associate user for tokens. Please try connecting from the app.',
-                'debug': {
-                    'state': state_value,
-                    'query_params': dict(request.args)
-                }
-            }), 400
-
-        token_data = {
-            'access_token': creds.token,
-            'refresh_token': getattr(creds, 'refresh_token', None),
-            'token_type': creds.token_uri and 'Bearer',
-            'scope': ' '.join(SCOPES),
-            'expiry': creds.expiry.isoformat() if getattr(creds, 'expiry', None) else None
-        }
-        print(f"   Prepared token_data keys: {list(token_data.keys())}")
-
-        print("   Saving tokens to database...")
-        saved = UserToken.save_tokens(user_id, 'google', token_data)
-        print(f"   Tokens saved: {saved}")
-
-        if not saved:
-            frontend_redirect = os.getenv('OAUTH_SUCCESS_REDIRECT')
-            if frontend_redirect:
-                query = urlencode({'status': 'error', 'message': 'token_storage_failed'})
-                return redirect(f"{frontend_redirect}?{query}")
-            return jsonify({'success': False, 'message': 'Failed to store Google tokens'}), 500
-
-        # You can redirect back to the frontend with a success flag
-        frontend_redirect = os.getenv('OAUTH_SUCCESS_REDIRECT')
-        if frontend_redirect:
-            query = urlencode({'status': 'success'})
-            print(f"   Redirecting to: {frontend_redirect}?{query}")
-            return redirect(f"{frontend_redirect}?{query}")
-
-        print("   Returning JSON success")
-        return jsonify({'success': True})
+    except ApiError:
+        return fail('not_configured')
     except Exception as e:
-        print(f"❌ OAUTH CALLBACK ERROR: {str(e)}")
-        print(f"   Error type: {type(e).__name__}")
-        import traceback
-        traceback.print_exc()
-        return jsonify({'success': False, 'message': str(e)}), 500
+        log.warning('Google token exchange failed: %s', e)
+        return fail('token_exchange_failed')
 
-@google_bp.route('/health', methods=['GET'])
-def health():
-    """Lightweight health endpoint for Google OAuth configuration.
-    Does NOT expose secrets. Intended for frontend to decide whether to show
-    'Connect Google Drive' or Drive UI elements.
-    """
+    creds = flow.credentials
+    granted = set(creds.granted_scopes or []) or set((flow.oauth2session.token or {}).get('scope') or [])
+    if granted and DRIVE_SCOPES[0] not in granted:
+        return fail('drive_permission_missing')
+
     try:
-        # Check for OAuth client config (for user connections)
-        oauth_vars = {
-            'GOOGLE_CLIENT_ID': bool(GOOGLE_CLIENT_ID),
-            'GOOGLE_CLIENT_SECRET': bool(GOOGLE_CLIENT_SECRET),
-            'GOOGLE_PROJECT_ID': bool(GOOGLE_PROJECT_ID),
-            'GOOGLE_REDIRECT_URI': bool(GOOGLE_REDIRECT_URI),
-        }
+        existing = UserToken.get_tokens(user_id, 'google') or {}
+    except Exception:
+        existing = {}
+    saved = UserToken.save_tokens(user_id, 'google', {
+        'access_token': creds.token,
+        'refresh_token': creds.refresh_token or existing.get('refresh_token'),
+        'token_type': 'Bearer',
+        'scope': ' '.join(sorted(granted)) if granted else ' '.join(SCOPES),
+        'expiry': creds.expiry.isoformat() if creds.expiry else None,
+    })
+    if not saved:
+        return fail('token_storage_failed')
 
-        # Check for Service Account config (for browsing shared content)
-        service_account_path = os.getenv('GOOGLE_APPLICATION_CREDENTIALS')
-        service_account_vars = {
-            'GOOGLE_APPLICATION_CREDENTIALS': bool(service_account_path and os.path.exists(service_account_path))
-        }
-
-        required_vars = {**oauth_vars, **service_account_vars}
-
-        env_ok = all(required_vars.values())
-        return jsonify({
-            'success': True,
-            'env_ok': env_ok,
-            'missing': [k for k, v in required_vars.items() if not v],
-        })
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+    drive_service.forget_user(user_id)
+    log.info('Google Drive connected for user %s', user_id)
+    return done(_frontend_url(return_path, drive='connected'))

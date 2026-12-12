@@ -1,289 +1,207 @@
-import { useRef, useEffect, useState, forwardRef, useImperativeHandle } from 'react';
+import { useRef, useEffect, useState, forwardRef, useImperativeHandle, useCallback } from 'react';
 import { Box, Typography, CircularProgress, Button } from '@mui/material';
-import { motion } from 'framer-motion';
-import { getDirectStreamUrl } from '../../utils/api';
+import { probeStreamError } from '../../utils/api';
 
-const VideoPlayer = forwardRef(({ isPlaying, isMuted, fileId = null, src = null, currentTime, onTimeUpdate }, ref) => {
+// Viewers re-seek only when they drift further than this from the host.
+// Smaller values cause visible stutter on every heartbeat.
+const VIEWER_DRIFT_SECONDS = 2;
+
+const MEDIA_ERROR_MESSAGES = {
+  2: 'Network error while loading the video. Check your connection and retry.',
+  3: 'The video could not be decoded. The file may be damaged.',
+  4: "Your browser can't play this video format. MP4 (H.264 video + AAC audio) works in every browser.",
+};
+
+/**
+ * Props
+ *  src            stream URL (Drive proxy or direct link)
+ *  isHost         host gets native controls; their play/pause/seek drive the room
+ *  isPlaying      desired state from the room
+ *  isMuted
+ *  sync           { time, receivedAt } — room position at a moment (performance.now())
+ *  onHostAction   (isPlaying, currentTime) => void  — host used the controls
+ *  onTimeUpdate   (currentTime) => void
+ *  onFatalError   ({ code, message }) => void — e.g. room closed, video changed
+ */
+const VideoPlayer = forwardRef(({ src, isHost = false, isPlaying, isMuted, sync, onHostAction, onTimeUpdate, onFatalError }, ref) => {
   const containerRef = useRef(null);
   const videoRef = useRef(null);
   const [error, setError] = useState(null);
-  const [loading, setLoading] = useState(false);
-  
-  // Prefer an explicit src when provided (e.g., Google Drive per-user URL); otherwise fall back to backend stream by fileId
-  const streamUrl = src ? src : (fileId ? getDirectStreamUrl(fileId) : null);
-  // Detect YouTube sources to render iframe instead of HTML5 video
-  const isYouTubeSrc = typeof streamUrl === 'string' && /(?:youtube\.com|youtu\.be)/i.test(streamUrl);
-  // Provide a stable origin for YouTube IFrame API to avoid "origins don't match" errors
-  const pageOrigin = (typeof window !== 'undefined' && window.location?.origin) ? window.location.origin : '';
-  const ytSrc = isYouTubeSrc
-    ? `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}enablejsapi=1&rel=0${pageOrigin ? `&origin=${encodeURIComponent(pageOrigin)}` : ''}`
-    : null;
+  const [loading, setLoading] = useState(Boolean(src));
+  const [needsClick, setNeedsClick] = useState(false);
+  // What *we* (not the user) just asked the element to do. The matching media
+  // event is swallowed instead of being echoed back to the room as a host
+  // action. Event-based, not timer-based: a seek over the Drive proxy can take
+  // seconds to report 'seeked'.
+  const expected = useRef({ playing: null, seekTo: null });
 
-  // Expose fullscreen controls to parent
   useImperativeHandle(ref, () => ({
-    async enterFullscreen() {
+    async toggleFullscreen() {
       try {
-        const el = containerRef.current;
-        if (!el) return;
-        if (document.fullscreenElement) return;
-        if (el.requestFullscreen) await el.requestFullscreen();
-      } catch (e) {
-        console.warn('enterFullscreen failed:', e);
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else await containerRef.current?.requestFullscreen?.();
+      } catch {
+        /* fullscreen not allowed (e.g. iframe) — ignore */
       }
     },
-    async exitFullscreen() {
-      try {
-        if (document.fullscreenElement && document.exitFullscreen) await document.exitFullscreen();
-      } catch (e) {
-        console.warn('exitFullscreen failed:', e);
-      }
-    },
-    isFullscreen() {
-      return Boolean(document.fullscreenElement);
-    }
+    currentTime: () => videoRef.current?.currentTime || 0,
+    isPaused: () => videoRef.current?.paused ?? true,
   }), []);
 
-  // Effect to handle play/pause
   useEffect(() => {
-    if (videoRef.current && videoRef.current.tagName === 'VIDEO') {
-      if (isPlaying) {
-        setLoading(true);
-        videoRef.current.play().catch(err => {
-          console.error('Error playing video:', err);
-          setError('Failed to play video. Please try again.');
-        }).finally(() => {
-          setLoading(false);
-        });
-      } else {
-        videoRef.current.pause();
-      }
-    }
-    // Note: YouTube iframe playback is not controlled via HTML5 video API.
-  }, [isPlaying]);
+    setError(null);
+    setNeedsClick(false);
+    setLoading(Boolean(src));
+    expected.current = { playing: null, seekTo: null };
+  }, [src]);
 
-  // Effect to handle mute/unmute
-  useEffect(() => {
-    if (videoRef.current && videoRef.current.tagName === 'VIDEO') {
-      videoRef.current.muted = isMuted;
-    }
-    // Note: Muting a YouTube iframe requires the YouTube IFrame API; not handled here.
-  }, [isMuted]);
-
-  // Keep currentTime in sync when provided
-  useEffect(() => {
+  const tryPlay = useCallback(async (programmaticCall = false) => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (programmaticCall) expected.current.playing = true;
     try {
-      if (videoRef.current && typeof currentTime === 'number' && !Number.isNaN(currentTime)) {
-        // Avoid excessive seeks; only set if drift is > 0.5s
-        const drift = Math.abs((videoRef.current.currentTime || 0) - currentTime);
-        if (drift > 0.5) {
-          videoRef.current.currentTime = currentTime;
-        }
+      await el.play();
+      setNeedsClick(false);
+    } catch (err) {
+      // No 'play' event follows a rejected play(), so stop expecting one.
+      if (programmaticCall) expected.current.playing = null;
+      if (err?.name === 'NotAllowedError') {
+        // Browsers block autoplay with sound until the user interacts.
+        setNeedsClick(true);
+      } else if (err?.name !== 'AbortError') {
+        setError('Playback failed. Please press Retry.');
       }
-    } catch (_) {}
-  }, [currentTime]);
-  
-  // Handle video errors
-  const handleVideoError = (e) => {
-    console.error('Video error:', e);
-    setError('Error loading video. Please check if the file is accessible.');
-    setLoading(false);
+    }
+  }, []);
+
+  // Apply desired play/pause.
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || error) return;
+    if (isPlaying && el.paused) tryPlay(true);
+    if (!isPlaying && !el.paused) {
+      expected.current.playing = false;
+      el.pause();
+    }
+  }, [isPlaying, src, error, tryPlay]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.muted = isMuted;
+  }, [isMuted, src]);
+
+  // Follow the room position (viewers always; host only on initial join).
+  useEffect(() => {
+    const el = videoRef.current;
+    if (!el || !sync || typeof sync.time !== 'number') return;
+    const elapsed = isPlaying ? (performance.now() - sync.receivedAt) / 1000 : 0;
+    const target = Math.max(0, sync.time + elapsed);
+    const apply = () => {
+      if (Math.abs((el.currentTime || 0) - target) > (isHost ? 0.5 : VIEWER_DRIFT_SECONDS)) {
+        expected.current.seekTo = target;
+        el.currentTime = target;
+      }
+    };
+    if (el.readyState >= 1) apply();
+    else el.addEventListener('loadedmetadata', apply, { once: true });
+    return () => el.removeEventListener('loadedmetadata', apply);
+    // isPlaying intentionally omitted: only a new sync point should seek.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sync, src, isHost]);
+
+  const reportHostAction = (playing) => {
+    if (!isHost || !videoRef.current) return;
+    onHostAction?.(playing, videoRef.current.currentTime || 0);
   };
 
-  // Film reel animation for loading state
-  const FilmReelLoading = () => (
-    <motion.div
-      animate={{ rotate: 360 }}
-      transition={{ duration: 2, repeat: Infinity, ease: 'linear' }}
-      style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}
-    >
-      <CircularProgress color="secondary" size={60} thickness={4} />
-    </motion.div>
-  );
+  const onPlayEvent = (playing) => {
+    if (expected.current.playing === playing) {
+      expected.current.playing = null;
+      return;
+    }
+    reportHostAction(playing);
+  };
+
+  const onSeekedEvent = () => {
+    const el = videoRef.current;
+    const target = expected.current.seekTo;
+    if (target !== null && el && Math.abs(el.currentTime - target) < 1) {
+      expected.current.seekTo = null;
+      return;
+    }
+    reportHostAction(!el?.paused);
+  };
+
+  const handleError = async () => {
+    setLoading(false);
+    const mediaCode = videoRef.current?.error?.code;
+    const problem = src ? await probeStreamError(src) : null;
+    if (problem) {
+      if (['room_closed', 'video_changed', 'stream_token_expired', 'stream_token_invalid'].includes(problem.code)) {
+        onFatalError?.(problem);
+      }
+      setError(problem.message);
+    } else {
+      setError(MEDIA_ERROR_MESSAGES[mediaCode] || 'This video could not be played.');
+    }
+  };
+
+  const retry = () => {
+    setError(null);
+    setLoading(true);
+    videoRef.current?.load();
+  };
+
+  const overlay = { position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 3 };
 
   return (
-    <Box
-      ref={containerRef}
-      sx={{
-        width: '100%',
-        height: '100%',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        position: 'relative',
-        overflow: 'hidden',
-        borderRadius: '8px',
-        bgcolor: '#000',
-      }}
-    >
-      {streamUrl ? (
-        <>
-          {loading && !isYouTubeSrc && (
-            <Box
-              sx={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: 'rgba(0, 0, 0, 0.7)',
-                zIndex: 2,
-              }}
-            >
-              <FilmReelLoading />
-            </Box>
-          )}
-          
-          {error && !isYouTubeSrc && (
-            <Box
-              sx={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                right: 0,
-                bottom: 0,
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-                justifyContent: 'center',
-                backgroundColor: 'rgba(0, 0, 0, 0.7)',
-                zIndex: 3,
-                p: 3,
-              }}
-            >
-              <Typography variant="h6" color="error" gutterBottom>
-                {error}
-              </Typography>
-              <Button
-                variant="contained"
-                color="primary"
-                onClick={() => {
-                  setError(null);
-                  if (videoRef.current && videoRef.current.tagName === 'VIDEO') {
-                    videoRef.current.load();
-                  }
-                }}
-                sx={{ mt: 2 }}
-              >
-                Retry
-              </Button>
-            </Box>
-          )}
+    <Box ref={containerRef} sx={{ width: '100%', height: '100%', position: 'relative', bgcolor: '#000', overflow: 'hidden', borderRadius: 1 }}>
+      {src ? (
+        <video
+          key={src}
+          ref={videoRef}
+          src={src}
+          style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+          controls={isHost}
+          controlsList="nodownload noplaybackrate"
+          disablePictureInPicture={!isHost}
+          playsInline
+          preload="metadata"
+          onLoadedData={() => setLoading(false)}
+          onCanPlay={() => setLoading(false)}
+          onPlaying={() => { setLoading(false); setNeedsClick(false); }}
+          onWaiting={() => setLoading(true)}
+          onError={handleError}
+          onPlay={() => onPlayEvent(true)}
+          onPause={() => { if (!videoRef.current?.ended) onPlayEvent(false); }}
+          onEnded={() => reportHostAction(false)}
+          onSeeked={onSeekedEvent}
+          onTimeUpdate={(e) => onTimeUpdate?.(e.currentTarget.currentTime || 0)}
+        />
+      ) : null}
 
-          {isYouTubeSrc ? (
-            <iframe
-              title="YouTube Player"
-              src={ytSrc}
-              style={{ width: '100%', height: '100%', border: 0 }}
-              allow="autoplay; encrypted-media; picture-in-picture"
-              allowFullScreen
-            />
-          ) : (
-            <video
-              ref={videoRef}
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'contain',
-              }}
-              controls={false}
-              playsInline
-              onError={handleVideoError}
-              onTimeUpdate={(e) => {
-                try {
-                  if (typeof onTimeUpdate === 'function') {
-                    onTimeUpdate(e.currentTarget.currentTime || 0);
-                  }
-                } catch (_) {}
-              }}
-            >
-              {/* Let the browser infer MIME type to support various formats */}
-              <source src={streamUrl} />
-              Your browser does not support the video tag.
-            </video>
-          )}
-        </>
-      ) : (
-        <Box
-          sx={{
-            display: 'flex',
-            flexDirection: 'column',
-            alignItems: 'center',
-            justifyContent: 'center',
-            height: '100%',
-            width: '100%',
-            backgroundColor: 'rgba(0, 0, 0, 0.8)',
-          }}
-        >
-          <FilmReelLoading />
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.5, duration: 0.5 }}
-          >
-            <Typography variant="h6" color="text.secondary" sx={{ mt: 3, textAlign: 'center' }}>
-              Waiting for video...<br />
-              <Typography variant="body2" sx={{ mt: 1 }}>
-                Add a movie from Google Drive to get started
-              </Typography>
-            </Typography>
-          </motion.div>
+      {loading && !error && src && (
+        <Box sx={{ ...overlay, pointerEvents: 'none', bgcolor: 'rgba(0,0,0,0.35)' }}>
+          <CircularProgress color="secondary" aria-label="Loading video" />
         </Box>
       )}
-      
-      {/* Virtual theater environment overlay */}
-      <Box
-        sx={{
-          position: 'absolute',
-          bottom: 0,
-          left: 0,
-          right: 0,
-          height: '15%',
-          background: 'linear-gradient(to top, rgba(0,0,0,0.7) 0%, rgba(0,0,0,0) 100%)',
-          pointerEvents: 'none',
-          zIndex: 1,
-        }}
-      />
-      
-      {/* Seats visualization at the bottom */}
-      <Box
-        sx={{
-          position: 'absolute',
-          bottom: 0,
-          left: 0,
-          right: 0,
-          height: '40px',
-          display: 'flex',
-          justifyContent: 'center',
-          alignItems: 'flex-end',
-          gap: 1,
-          pb: 1,
-          zIndex: 2,
-        }}
-      >
-        {Array.from({ length: 5 }).map((_, index) => (
-          <motion.div
-            key={index}
-            initial={{ opacity: 0, y: 10 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.1 * index, duration: 0.3 }}
-          >
-            <Box
-              sx={{
-                width: '20px',
-                height: '8px',
-                backgroundColor: index === 2 ? 'primary.main' : 'rgba(255,255,255,0.3)',
-                borderTopLeftRadius: '3px',
-                borderTopRightRadius: '3px',
-              }}
-            />
-          </motion.div>
-        ))}
-      </Box>
+
+      {needsClick && !error && (
+        <Box sx={{ ...overlay, bgcolor: 'rgba(0,0,0,0.55)' }}>
+          <Button variant="contained" size="large" onClick={() => { setNeedsClick(false); tryPlay(); }}>
+            Click to start watching
+          </Button>
+        </Box>
+      )}
+
+      {error && (
+        <Box sx={{ ...overlay, flexDirection: 'column', gap: 2, p: 3, textAlign: 'center', bgcolor: 'rgba(0,0,0,0.8)' }} role="alert">
+          <Typography variant="h6" color="error.light">{error}</Typography>
+          <Button variant="contained" onClick={retry}>Retry</Button>
+        </Box>
+      )}
     </Box>
   );
 });
 
+VideoPlayer.displayName = 'VideoPlayer';
 export default VideoPlayer;

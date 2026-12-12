@@ -1,389 +1,219 @@
+"""Google Drive access using each host's own OAuth tokens.
+
+Viewers never need Google accounts: the room's stream endpoint reads the
+host's file with the host's credentials and proxies the bytes."""
+import logging
 import os
-import json
-import time
-from google.oauth2 import service_account
+import threading
+from datetime import datetime, timezone
+
+from google.auth.exceptions import RefreshError, TransportError
+from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
-from google.auth.transport.requests import Request
-from google.auth.exceptions import RefreshError
 from googleapiclient.discovery import build
-from googleapiclient.http import MediaIoBaseDownload, MediaFileUpload
 from googleapiclient.errors import HttpError
-import io
-import re
+
+from app.config import settings
+from app.errors import ApiError
+
+log = logging.getLogger(__name__)
+
+# Must equal the scopes requested in the OAuth flow: asking Google to refresh
+# with *more* scopes than the user granted fails with invalid_scope.
+DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
+VIDEO_EXTENSIONS = {'.mp4', '.m4v', '.webm', '.mov', '.mkv', '.avi', '.wmv', '.flv', '.3gp', '.ts', '.ogv', '.mpg', '.mpeg'}
+STREAM_CHUNK_SIZE = 256 * 1024
+
+
+class DriveNotConnected(Exception):
+    """User has no usable Google tokens stored."""
+
+
+class DriveStreamError(Exception):
+    def __init__(self, status, reason, message):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.message = message
+
+
+def is_video_file(mime_type, name):
+    if mime_type and mime_type.startswith('video/'):
+        return True
+    return os.path.splitext((name or '').lower())[1] in VIDEO_EXTENSIONS
+
+
+def _parse_expiry(value):
+    """ISO string / datetime -> naive UTC datetime (what google-auth expects)."""
+    if not value:
+        return None
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except (TypeError, ValueError):
+        return None
+
 
 class DriveService:
     def __init__(self):
-        self._service = None
-        self._token_expiry = 0
-        self._cache = {}
-        self._cache_expiry = {}
-        self._cache_duration = 300  # Cache duration in seconds (5 minutes)
-        self._user_services = {}
-    
-    @property
-    def service(self):
-        """Get or create Google Drive service"""
-        current_time = time.time()
-        
-        # Check if service exists and token is still valid
-        if self._service is None or current_time >= self._token_expiry:
-            # Load credentials from the service account file
-            credentials_path = os.getenv('GOOGLE_APPLICATION_CREDENTIALS')
-            
-            if not credentials_path or not os.path.exists(credentials_path):
-                raise Exception("Google Drive credentials file not found")
-            
-            credentials = service_account.Credentials.from_service_account_file(
-                credentials_path,
-                scopes=['https://www.googleapis.com/auth/drive.readonly']
-            )
-            
-            # Build the service
-            self._service = build('drive', 'v3', credentials=credentials)
-            # Set token expiry (1 hour is typical for Google API tokens)
-            self._token_expiry = current_time + 3600
-        
-        return self._service
+        self._creds = {}  # user_id -> Credentials (reused across Range requests)
+        self._lock = threading.Lock()
 
-    # ---------- Per-user OAuth service ----------
-    def _get_user_credentials(self, user_id):
-        """Build google.oauth2.credentials.Credentials for a user from stored tokens"""
+    # ----- credentials -------------------------------------------------------
+
+    def forget_user(self, user_id):
+        with self._lock:
+            self._creds.pop(str(user_id), None)
+
+    def user_credentials(self, user_id):
+        """Valid OAuth credentials for a user, refreshing (and persisting) when
+        expired. Raises DriveNotConnected or RefreshError (token revoked)."""
         from app.models import UserToken
-        record = UserToken.get_tokens(user_id, 'google')
-        if not record:
-            raise Exception('No Google tokens found for user')
+
+        uid = str(user_id)
+        with self._lock:
+            cached = self._creds.get(uid)
+        if cached is not None and cached.valid:
+            return cached
+
+        record = UserToken.get_tokens(uid, 'google')
+        if not record or not (record.get('refresh_token') or record.get('access_token')):
+            raise DriveNotConnected(uid)
+
         creds = Credentials(
             token=record.get('access_token'),
             refresh_token=record.get('refresh_token'),
             token_uri='https://oauth2.googleapis.com/token',
-            client_id=os.getenv('GOOGLE_CLIENT_ID'),
-            client_secret=os.getenv('GOOGLE_CLIENT_SECRET'),
-            scopes=[
-                'https://www.googleapis.com/auth/drive.readonly',
-                'https://www.googleapis.com/auth/drive.file'
-            ]
+            client_id=settings.GOOGLE_CLIENT_ID,
+            client_secret=settings.GOOGLE_CLIENT_SECRET,
+            scopes=DRIVE_SCOPES,
+            expiry=_parse_expiry(record.get('expiry')),
         )
-        print(f"   OAuth scopes for user {user_id}: {getattr(creds, 'scopes', None)}")
-        # Refresh if needed, handle revoked/expired refresh tokens gracefully
-        try:
-            if not creds.valid and creds.refresh_token:
-                creds.refresh(Request())
-                # Persist updated access token/expiry
-                updated = {
-                    'access_token': creds.token,
-                    'refresh_token': creds.refresh_token,
-                    'token_type': 'Bearer',
-                    'scope': 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file',
-                    'expiry': creds.expiry.isoformat() if getattr(creds, 'expiry', None) else None
-                }
-                UserToken.save_tokens(user_id, 'google', updated)
-        except RefreshError as e:
-            msg = str(e)
-            # Invalidate tokens if refresh token is invalid/revoked
+        if not creds.valid:
+            if not creds.refresh_token:
+                raise DriveNotConnected(uid)
             try:
-                reason = 'invalid_grant' if 'invalid_grant' in msg.lower() else 'refresh_error'
-                UserToken.invalidate_tokens(user_id, 'google', reason=reason)
-            except Exception:
-                pass
-            # Drop any cached service to avoid reusing bad creds
-            self._user_services.pop(user_id, None)
-            # Propagate so routes can return 401 with reauth_required
-            raise
+                creds.refresh(Request())
+            except RefreshError as e:
+                reason = 'invalid_grant' if 'invalid_grant' in str(e).lower() else 'refresh_error'
+                UserToken.invalidate_tokens(uid, 'google', reason=reason)
+                self.forget_user(uid)
+                raise
+            UserToken.save_tokens(uid, 'google', {
+                'access_token': creds.token,
+                'refresh_token': creds.refresh_token,
+                'token_type': 'Bearer',
+                'scope': ' '.join(DRIVE_SCOPES),
+                'expiry': creds.expiry.isoformat() if creds.expiry else None,
+            })
+        with self._lock:
+            self._creds[uid] = creds
         return creds
 
     def user_service(self, user_id):
-        """Get a Drive service bound to the user's OAuth credentials"""
-        if user_id in self._user_services:
-            return self._user_services[user_id]
-        creds = self._get_user_credentials(user_id)
-        svc = build('drive', 'v3', credentials=creds)
-        self._user_services[user_id] = svc
-        return svc
-    
-    def _is_video_file(self, mime_type, file_name):
-        """Check if file is a video based on mime type or extension"""
-        # More comprehensive video mime types
-        video_mime_types = [
-            'video/mp4', 'video/x-matroska', 'video/quicktime', 'video/x-msvideo', 
-            'video/x-ms-wmv', 'video/webm', 'video/avi', 'video/x-flv', 
-            'video/3gpp', 'video/x-ms-asf', 'video/mp2t', 'video/ogg'
-        ]
-        
-        video_extensions = [
-            '.mp4', '.mkv', '.mov', '.avi', '.wmv', '.webm', '.flv', '.m4v',
-            '.3gp', '.asf', '.ts', '.ogv', '.mpg', '.mpeg', '.m2v'
-        ]
-        
-        # Check mime type first (more reliable)
-        if mime_type:
-            # Check for exact matches
-            if mime_type in video_mime_types:
-                return True
-            # Check for general video/* pattern
-            if mime_type.startswith('video/'):
-                return True
-        
-        # Fallback to file extension
-        if file_name:
-            _, ext = os.path.splitext(file_name.lower())
-            if ext in video_extensions:
-                return True
-        
-        return False
-    
-    def list_movies(self, folder_id=None, recursive=False, depth=0, max_depth=2):
-        """List all movie files in the specified Google Drive folder
-        
-        Args:
-            folder_id (str, optional): ID of the folder to list. Defaults to None (uses root or configured default).
-            recursive (bool, optional): Whether to recursively list files in subfolders. Defaults to False.
-            depth (int, optional): Current recursion depth. Defaults to 0.
-            max_depth (int, optional): Maximum recursion depth. Defaults to 2.
-            
-        Returns:
-            list: List of folders and movie files
-        """
-        # Check cache first. max_depth must be part of the key: a shallow
-        # query's cached result must never be served to a deeper-recursion
-        # request for the same folder, or nested items go missing silently.
-        cache_key = f"folder_{folder_id or 'root'}_recursive_{recursive}_maxdepth_{max_depth}"
-        if cache_key in self._cache and time.time() < self._cache_expiry.get(cache_key, 0):
-            print(f"Using cached results for {cache_key}")
-            return self._cache[cache_key]
-        
+        return build('drive', 'v3', credentials=self.user_credentials(user_id), cache_discovery=False)
+
+    # ----- listing / metadata -------------------------------------------------
+
+    def list_user_videos(self, user_id, max_items=500):
+        svc = self.user_service(user_id)
+        videos, page_token = [], None
         try:
-            # If no folder_id is provided, use the root folder or the configured default folder
-            if not folder_id:
-                folder_id = 'root'
-            
-            # Query parameters
-            query = f"'{folder_id}' in parents and trashed = false"
-            fields = "files(id, name, mimeType, size, createdTime, modifiedTime, thumbnailLink, webContentLink)"
-            
-            # Execute the query
-            results = self.service.files().list(
-                q=query,
-                fields=fields,
-                pageSize=1000
-            ).execute()
-            
-            items = results.get('files', [])
-            
-            # Filter for video files and folders
-            movies = []
-            folders = []
-            
-            for item in items:
-                if item['mimeType'] == 'application/vnd.google-apps.folder':
-                    folder_item = {
-                        'id': item['id'],
-                        'name': item['name'],
-                        'type': 'folder',
-                        'createdTime': item.get('createdTime'),
-                        'modifiedTime': item.get('modifiedTime'),
-                        'parent_folder_id': folder_id
-                    }
-                    folders.append(folder_item)
-                elif self._is_video_file(item.get('mimeType'), item.get('name')):
-                    movie_item = {
-                        'id': item['id'],
-                        'name': item['name'],
-                        'type': 'video',
-                        'size': item.get('size'),
-                        'createdTime': item.get('createdTime'),
-                        'modifiedTime': item.get('modifiedTime'),
-                        'thumbnailLink': item.get('thumbnailLink'),
-                        'webContentLink': item.get('webContentLink'),
-                        'parent_folder_id': folder_id
-                    }
-                    
-                    # Try to save metadata to MongoDB
-                    try:
-                        from app.models import MovieMetadata
-                        MovieMetadata.save_metadata(movie_item)
-                    except Exception as e:
-                        print(f"Failed to save metadata to MongoDB: {e}")
-                    
-                    movies.append(movie_item)
-            
-            # Combine folders and movies, with folders first
-            result = folders + movies
-            
-            # If recursive and not at max depth, get contents of all subfolders.
-            # Each subfolder is queried exactly once here (not once more
-            # up-front just for item_count) — item_count/has_videos are
-            # derived from this same recursive fetch's direct children.
-            if recursive and depth < max_depth:
-                all_results = result.copy()
-                for folder in folders:
-                    try:
-                        folder_contents = self.list_movies(folder['id'], True, depth + 1, max_depth)
-                        direct_children = [c for c in folder_contents if c.get('parent_folder_id') == folder['id']]
-                        folder['item_count'] = len(direct_children)
-                        folder['has_videos'] = any(c.get('type') == 'video' for c in direct_children)
-                        all_results.extend(folder_contents)
-                    except Exception as e:
-                        print(f"Error getting recursive folder contents: {e}")
-                        folder['item_count'] = 0
-                        folder['has_videos'] = False
-                result = all_results
-            
-            # Cache the results
-            self._cache[cache_key] = result
-            self._cache_expiry[cache_key] = time.time() + self._cache_duration
-            
-            return result
-        
-        except HttpError as error:
-            print(f"An error occurred: {error}")
-            raise Exception(f"Failed to list files: {error}")
-
-    # ---------- User-owned files operations ----------
-    def list_user_videos(self, user_id):
-        """List video files in the user's Drive that the app can access"""
-        try:
-            print(f"🔍 list_user_videos: Getting service for user {user_id}")
-            svc = self.user_service(user_id)
-
-            # Debug: identify the Drive user
-            try:
-                about = svc.about().get(fields="user(displayName,emailAddress), storageQuota").execute()
-                user_info = about.get('user', {})
-                print(f"   Drive user: {user_info.get('emailAddress')} ({user_info.get('displayName')})")
-            except Exception as dbg_e:
-                print(f"   Could not fetch Drive about(): {dbg_e}")
-
-            # Query only video files
-            query = "mimeType contains 'video/' and trashed = false"
-            fields = "nextPageToken, files(id, name, mimeType, size, createdTime, modifiedTime, thumbnailLink)"
-            print(f"   Query: {query}")
-            print(f"   Fields: {fields}")
-
-            # Page through all results; include shared drives just in case
-            all_items = []
-            page_token = None
-            while True:
+            while len(videos) < max_items:
                 result = svc.files().list(
-                    q=query,
-                    fields=fields,
-                    pageSize=1000,
+                    q="mimeType contains 'video/' and trashed = false",
+                    fields='nextPageToken, files(id, name, mimeType, size, modifiedTime, thumbnailLink)',
+                    pageSize=200,
                     pageToken=page_token,
                     spaces='drive',
-                    corpora='user',
-                    includeItemsFromAllDrives=True,
-                    supportsAllDrives=True,
-                    orderBy='modifiedTime desc'
+                    orderBy='modifiedTime desc',
                 ).execute()
-                items = result.get('files', [])
-                all_items.extend(items)
+                for f in result.get('files', []):
+                    if is_video_file(f.get('mimeType'), f.get('name')):
+                        videos.append({
+                            'id': f['id'], 'name': f.get('name'), 'mimeType': f.get('mimeType'),
+                            'size': f.get('size'), 'modifiedTime': f.get('modifiedTime'),
+                            'thumbnailLink': f.get('thumbnailLink'), 'type': 'video',
+                        })
                 page_token = result.get('nextPageToken')
                 if not page_token:
                     break
+        except HttpError as e:
+            log.warning('Drive list failed for user %s: %s', user_id, e)
+            raise ApiError('Google Drive did not return your videos. Please try again.', 502, 'drive_error')
+        return videos[:max_items]
 
-            print(f"   Total files found (pre-filter): {len(all_items)}")
-
-            # Debug: show first few files
-            for i, item in enumerate(all_items[:5]):
-                print(f"   File {i+1}: {item.get('name')} - {item.get('mimeType')}")
-                print(f"     Is video: {self._is_video_file(item.get('mimeType'), item.get('name'))}")
-
-            videos = [
-                {
-                    'id': it['id'],
-                    'name': it['name'],
-                    'mimeType': it.get('mimeType'),
-                    'size': it.get('size'),
-                    'createdTime': it.get('createdTime'),
-                    'modifiedTime': it.get('modifiedTime'),
-                    'thumbnailLink': it.get('thumbnailLink'),
-                    'type': 'video'
-                }
-                for it in all_items if self._is_video_file(it.get('mimeType'), it.get('name'))
-            ]
-            print(f"   Videos after filtering: {len(videos)}")
-            return videos
-        except HttpError as error:
-            print(f"❌ Drive API error: {error}")
-            raise Exception(f"Failed to list user files: {error}")
-        except Exception as error:
-            print(f"❌ Unexpected error in list_user_videos: {error}")
-            import traceback
-            traceback.print_exc()
-            raise error
-
-    def upload_user_file(self, user_id, file_path, mime_type=None, folder_id=None, name=None):
-        """Upload a file to the user's Drive and return file metadata"""
+    def get_user_file(self, user_id, file_id):
+        """Metadata for a file the user can read, or None if it isn't accessible."""
         try:
-            svc = self.user_service(user_id)
-            metadata = {'name': name or os.path.basename(file_path)}
-            if folder_id:
-                metadata['parents'] = [folder_id]
-            media = MediaFileUpload(file_path, mimetype=mime_type, resumable=True)
-            request = svc.files().create(body=metadata, media_body=media, fields='id, name, mimeType, size, createdTime, modifiedTime, thumbnailLink')
-            response = None
-            while response is None:
-                status, response = request.next_chunk()
-            return response
-        except HttpError as error:
-            print(f"An error occurred: {error}")
-            raise Exception(f"Failed to upload file: {error}")
-    
-    def get_stream_link(self, file_id):
-        """Generate a direct streaming link for a Google Drive file"""
-        try:
-            # Get file metadata to confirm it exists and is accessible
-            file_metadata = self.get_file_metadata(file_id)
-            
-            # For Google Drive, we can use the files.get media endpoint
-            # But for a web application, it's better to proxy the content or use a signed URL
-            # Since Google Drive doesn't provide direct streaming URLs that work in browsers,
-            # we'll return a URL to our own endpoint that will proxy the content
-            
-            # This is a simplified approach - in production, you might want to use signed URLs
-            # or implement token-based authentication for these streaming links
-            base_url = os.getenv('API_BASE_URL', 'http://localhost:5000').rstrip('/')
-            
-            # If the configured base URL already ends with '/api', avoid adding it twice
-            if base_url.endswith('/api'):
-                # Generate URL with single '/api'
-                stream_url = f"{base_url}/stream/{file_id}"
-            else:
-                # Append '/api' segment if not present
-                stream_url = f"{base_url}/api/stream/{file_id}"
-            
-            # Save metadata to MongoDB if available
-            try:
-                from app.models import MovieMetadata
-                MovieMetadata.save_metadata(file_metadata)
-            except Exception as e:
-                print(f"Failed to save metadata to MongoDB: {e}")
-            
-            return stream_url
-        
-        except HttpError as error:
-            print(f"An error occurred: {error}")
-            raise Exception(f"Failed to generate streaming link: {error}")
-    
-    def get_file_metadata(self, file_id):
-        """Get metadata for a specific file"""
-        # Check cache first
-        cache_key = f"file_{file_id}"   
-        if cache_key in self._cache and time.time() < self._cache_expiry.get(cache_key, 0):
-            return self._cache[cache_key]
-        
-        try:
-            # Get file metadata
-            file = self.service.files().get(
-                fileId=file_id,
-                fields="id, name, mimeType, size, createdTime, modifiedTime, thumbnailLink"
+            return self.user_service(user_id).files().get(
+                fileId=file_id, fields='id, name, mimeType, size', supportsAllDrives=True,
             ).execute()
-            
-            # Cache the result
-            self._cache[cache_key] = file
-            self._cache_expiry[cache_key] = time.time() + self._cache_duration
-            
-            return file
-        
-        except HttpError as error:
-            print(f"An error occurred: {error}")
-            raise Exception(f"Failed to get file metadata: {error}")
+        except HttpError as e:
+            if e.resp.status in (403, 404):
+                return None
+            raise ApiError('Could not reach Google Drive. Please try again.', 502, 'drive_error')
+
+    # ----- streaming ---------------------------------------------------------
+
+    def open_stream(self, user_id, file_id, range_header=None):
+        """Open a streaming GET to Drive (Range passed through untouched).
+        Returns (status, headers, generator). Raises DriveStreamError,
+        DriveNotConnected or RefreshError."""
+        creds = self.user_credentials(user_id)
+        session = AuthorizedSession(creds)
+        headers = {'Range': range_header} if range_header else {}
+        try:
+            upstream = session.get(
+                f'https://www.googleapis.com/drive/v3/files/{file_id}',
+                params={'alt': 'media', 'supportsAllDrives': 'true'},
+                headers=headers, stream=True, timeout=(10, 60),
+            )
+        except (TransportError, OSError) as e:
+            session.close()
+            log.warning('Drive stream connection failed: %s', e)
+            raise DriveStreamError(502, 'network', 'Could not reach Google Drive. Please try again.')
+
+        if upstream.status_code >= 400:
+            status = upstream.status_code
+            try:
+                body = upstream.json()
+                reason = (body.get('error', {}).get('errors') or [{}])[0].get('reason', '')
+            except Exception:
+                reason = ''
+            upstream.close()
+            session.close()
+            if status == 401:
+                self.forget_user(user_id)
+                raise RefreshError('Drive returned 401')
+            if status == 404:
+                raise DriveStreamError(404, 'not_found', 'This video is no longer in the host\'s Google Drive (it may have been deleted or moved).')
+            if status == 416:
+                raise DriveStreamError(416, 'range', 'Requested range not satisfiable.')
+            if status == 403 and 'quota' in reason.lower():
+                raise DriveStreamError(429, reason, 'Google Drive download limit reached for this file. Please try again later.')
+            if status == 403:
+                raise DriveStreamError(403, reason or 'forbidden', 'The host\'s Google account can no longer access this video.')
+            raise DriveStreamError(502, reason or 'upstream', 'Google Drive returned an error while streaming. Please try again.')
+
+        out_headers = {}
+        for name in ('Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges'):
+            if upstream.headers.get(name):
+                out_headers[name] = upstream.headers[name]
+        out_headers.setdefault('Accept-Ranges', 'bytes')
+
+        def generate():
+            try:
+                for chunk in upstream.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                    if chunk:
+                        yield chunk
+            finally:
+                upstream.close()
+                session.close()
+
+        return upstream.status_code, out_headers, generate
+
+
+drive_service = DriveService()

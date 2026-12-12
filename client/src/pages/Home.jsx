@@ -6,12 +6,11 @@ import {
   Typography,
   Card,
   CardContent,
-  CardMedia,
   TextField,
   useTheme,
 } from '@mui/material';
 import Grid from '@mui/material/Unstable_Grid2';
-import { PlayArrow, Add, Group, Movie } from '@mui/icons-material';
+import { Add, Group, Movie, PlayArrow } from '@mui/icons-material';
 import { motion } from 'framer-motion';
 
 const Home = () => {
@@ -168,40 +167,72 @@ const Home = () => {
 
         <Box
           sx={{
-            width: { xs: '100%', md: '45%' },
-            position: 'relative',
-            height: { xs: '300px', md: '400px' },
+            width: { xs: '100%', md: '47%' },
+            minWidth: 0,
           }}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.8 }}
             animate={{ opacity: 1, scale: 1 }}
             transition={{ duration: 0.8, delay: 0.3 }}
-            style={{
-              position: 'absolute',
-              width: '100%',
-              height: '100%',
-              borderRadius: '20px',
-              overflow: 'hidden',
-              boxShadow: '0 20px 80px rgba(0, 0, 0, 0.5)',
-            }}
+            style={{ width: '100%' }}
           >
             <Box
               sx={{
-                width: '100%',
-                height: '100%',
-                backgroundColor: theme.palette.background.paper,
-                borderRadius: '20px',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                background: 'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)',
+                p: { xs: 1.25, sm: 2 },
+                borderRadius: '24px',
+                background: 'linear-gradient(145deg, #222840 0%, #111522 100%)',
+                border: '1px solid rgba(255,255,255,0.09)',
+                boxShadow: '0 28px 90px rgba(0,0,0,0.42), inset 0 1px rgba(255,255,255,0.08)',
               }}
             >
-              <Typography variant="h4" sx={{ color: 'rgba(255,255,255,0.1)' }}>
-                Theater Preview
-              </Typography>
-              {/* In a real app, this would be a preview of the theater UI */}
+              <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', px: 1, pb: 1.5 }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
+                  <Movie sx={{ color: '#c6a0ff', fontSize: 19 }} />
+                  <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.78)', fontWeight: 700, letterSpacing: 1.1 }}>
+                    YOUR MOVIE NIGHT
+                  </Typography>
+                </Box>
+                <Typography variant="caption" sx={{ color: 'rgba(255,255,255,0.48)' }}>CINEMASYNC</Typography>
+              </Box>
+
+              <Box sx={{
+                position: 'relative', aspectRatio: '16 / 9', overflow: 'hidden', borderRadius: 2,
+                display: 'flex', alignItems: 'center', justifyContent: 'center', textAlign: 'center',
+                px: 2, bgcolor: '#12182a',
+                background: 'radial-gradient(ellipse at 50% 45%, rgba(116,65,199,0.26), transparent 48%), linear-gradient(145deg, #1b2440 0%, #111522 72%)',
+                '&::before': { content: '""', position: 'absolute', width: 230, height: 230, borderRadius: '50%', border: '1px solid rgba(191,157,255,0.09)' },
+                '&::after': { content: '""', position: 'absolute', width: 310, height: 310, borderRadius: '50%', border: '1px solid rgba(191,157,255,0.06)' },
+              }}>
+                <Box sx={{ position: 'relative', zIndex: 1, maxWidth: 420, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+                  <Box sx={{
+                    width: 58, height: 58, mb: 1.5, borderRadius: '18px', display: 'grid', placeItems: 'center',
+                    color: '#d4b7ff', bgcolor: 'rgba(145,94,225,0.16)', border: '1px solid rgba(194,158,255,0.22)',
+                    boxShadow: '0 0 42px rgba(135,83,217,0.18)',
+                  }}>
+                    {roomCode.trim() ? <Group sx={{ fontSize: 30 }} /> : <Movie sx={{ fontSize: 30 }} />}
+                  </Box>
+                  <Typography variant="h5" sx={{ color: 'white', fontWeight: 750, mb: 0.75 }}>
+                    {roomCode.trim() ? 'You’re almost in' : 'Your movie night starts here'}
+                  </Typography>
+                  <Typography variant="body2" sx={{ color: 'rgba(226,231,245,0.68)', mb: 2, maxWidth: 350 }}>
+                    {roomCode.trim()
+                      ? 'Join your friends and watch together in sync.'
+                      : 'Enter a room code to join friends and watch together in sync.'}
+                  </Typography>
+                  {roomCode.trim() ? (
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap', justifyContent: 'center' }}>
+                      <Typography sx={{ px: 1.5, py: 0.6, borderRadius: 1.5, color: '#e6d4ff', bgcolor: 'rgba(145,94,225,0.14)', border: '1px solid rgba(194,158,255,0.2)', fontFamily: 'monospace', letterSpacing: 2, fontWeight: 700 }}>
+                        {roomCode.trim().toUpperCase()}
+                      </Typography>
+                    </Box>
+                  ) : (
+                    <Typography variant="caption" sx={{ color: 'rgba(226,231,245,0.48)', letterSpacing: 0.3 }}>
+                      Your friends’ room is just one code away
+                    </Typography>
+                  )}
+                </Box>
+              </Box>
             </Box>
           </motion.div>
         </Box>

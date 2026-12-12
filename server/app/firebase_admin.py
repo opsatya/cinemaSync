@@ -1,34 +1,42 @@
-import firebase_admin
-from firebase_admin import credentials, auth
+import logging
 import os
 
+import firebase_admin
+from firebase_admin import auth, credentials
+
+from app.config import settings
+
+log = logging.getLogger(__name__)
+
+
+class FirebaseNotConfigured(Exception):
+    pass
+
+
 def init_firebase():
-    """Initialize Firebase Admin SDK"""
+    """Initialise the Firebase Admin SDK (used only to verify ID tokens)."""
+    if firebase_admin._apps:
+        return True
+    path = settings.FIREBASE_SERVICE_ACCOUNT_KEY
+    if not path or not os.path.exists(path):
+        log.error('Firebase Admin SDK not initialised: FIREBASE_SERVICE_ACCOUNT_KEY is missing or the file does not exist')
+        return False
     try:
-        # Use a dedicated service account for Firebase if available.
-        # This avoids conflicts if Google Drive uses a different project.
-        cred_path = os.getenv('FIREBASE_SERVICE_ACCOUNT_KEY')
-
-        # Fallback to the general Google service account if the dedicated one is not set.
-        if not cred_path:
-            cred_path = os.getenv('GOOGLE_APPLICATION_CREDENTIALS')
-            if cred_path:
-                print("⚠️  Using GOOGLE_APPLICATION_CREDENTIALS for Firebase. It's recommended to set a dedicated FIREBASE_SERVICE_ACCOUNT_KEY to avoid project conflicts.")
-
-        if cred_path and not firebase_admin._apps:
-            cred = credentials.Certificate(cred_path)
-            firebase_admin.initialize_app(cred)
-            print("✅ Firebase Admin SDK initialized successfully.")
-        else:
-            print("🔥 Firebase Admin SDK not initialized. Missing FIREBASE_SERVICE_ACCOUNT_KEY or GOOGLE_APPLICATION_CREDENTIALS.")
+        firebase_admin.initialize_app(credentials.Certificate(path))
+        log.info('Firebase Admin SDK initialised')
+        return True
     except Exception as e:
-        print(f"🔥 Failed to initialize Firebase Admin SDK: {e}")
+        log.error('Firebase Admin SDK failed to initialise: %s', e)
+        return False
+
 
 def verify_firebase_token(id_token):
-    """Verify Firebase ID token and return user data"""
+    """Decoded claims, or None if the token is invalid/expired.
+    Raises FirebaseNotConfigured if the SDK could not be initialised."""
+    if not firebase_admin._apps and not init_firebase():
+        raise FirebaseNotConfigured()
     try:
-        decoded_token = auth.verify_id_token(id_token)
-        return decoded_token
+        return auth.verify_id_token(id_token)
     except Exception as e:
-        print(f"Error verifying Firebase token: {e}")
+        log.info('Rejected Firebase ID token: %s', type(e).__name__)
         return None

@@ -21,8 +21,10 @@ const Login = () => {
   const navigate = useNavigate();
   const { search } = useLocation();
   const params = new URLSearchParams(search);
-  const redirectTo = params.get('redirect') || '/';
-  const { login, loginWithGoogle } = useAuth();
+  const rawRedirect = params.get('redirect') || '/';
+  // Only same-site paths, never an absolute URL (open-redirect protection).
+  const redirectTo = rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') ? rawRedirect : '/';
+  const { login, loginWithGoogle, error: authError, clearError } = useAuth();
   const [formData, setFormData] = useState({
     email: '',
     password: '',
@@ -39,13 +41,11 @@ const Login = () => {
     try {
       setLoading(true);
       setError('');
+      clearError?.();
       await loginWithGoogle();
+      navigate(redirectTo, { replace: true });
     } catch (err) {
-      if (err.code === 'auth/operation-not-allowed') {
-        setError('Google sign-in is not enabled in Firebase. Please enable it in Firebase Console > Authentication > Sign-in method.');
-      } else {
-        setError('Failed to sign in with Google: ' + err.message);
-      }
+      setError(err.message);
     } finally {
       setLoading(false);
     }
@@ -61,24 +61,13 @@ const Login = () => {
     
     try {
       setError('');
+      clearError?.();
       setLoading(true);
       await login(formData.email, formData.password);
       navigate(redirectTo, { replace: true });
     } catch (err) {
-      if (err.code === 'auth/user-not-found') {
-        setError('No account found for this email. Please register to continue.');
-        setTimeout(() => {
-          window.location.href = '/register';
-        }, 2000);
-      } else if (err.code === 'auth/wrong-password') {
-        setError('Incorrect password. Please try again.');
-      } else if (err.code === 'auth/invalid-email') {
-        setError('Please enter a valid email address.');
-      } else if (err.code === 'auth/too-many-requests') {
-        setError('Too many failed attempts. Please try again later.');
-      } else {
-        setError('Failed to log in: ' + (err.message || 'Unknown error'));
-      }
+      // Messages from useFirebaseAuth are already user-friendly.
+      setError(err.message || 'Sign-in failed. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -125,9 +114,9 @@ const Login = () => {
               Sign in to CinemaSync
             </Typography>
             
-            {error && (
-              <Alert severity="error" sx={{ width: '100%', mb: 2 }}>
-                {error}
+            {(error || authError) && (
+              <Alert severity="error" sx={{ width: '100%', mb: 2 }} role="alert">
+                {error || authError}
               </Alert>
             )}
             

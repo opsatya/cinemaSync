@@ -12,7 +12,6 @@ import {
   useTheme,
   Grid,
   Alert,
-  Snackbar,
 } from '@mui/material';
 import { PersonAddOutlined, Google } from '@mui/icons-material';
 import { motion } from 'framer-motion';
@@ -31,8 +30,6 @@ const Register = () => {
   });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const [openSnackbar, setOpenSnackbar] = useState(false);
-  const [snackbarMessage, setSnackbarMessage] = useState('');
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -46,7 +43,7 @@ const Register = () => {
       await loginWithGoogle();
       navigate('/my-rooms');
     } catch (err) {
-      setError('Failed to sign up with Google: ' + err.message);
+      setError(err.message);
     } finally {
       setLoading(false);
     }
@@ -79,23 +76,16 @@ const Register = () => {
       const displayName = `${formData.firstName} ${formData.lastName}`;
       
       // Register with email, password, and display name
-      await register(formData.email, formData.password, displayName);
-      
-      setSnackbarMessage('Registration successful! Please log in.');
-      setOpenSnackbar(true);
-      setTimeout(() => {
-        navigate('/login');
-      }, 1500);
+      // register() also signs the user in, so go straight to the app.
+      await register(formData.email.trim(), formData.password, displayName.trim());
+      navigate('/', { replace: true });
     } catch (err) {
-      setError('Failed to create an account: ' + (err.message || 'Unknown error'));
+      setError(err.message || 'Could not create your account. Please try again.');
     } finally {
       setLoading(false);
     }
   };
 
-  const handleCloseSnackbar = () => {
-    setOpenSnackbar(false);
-  };
 
   return (
     <Container component="main" maxWidth="sm" sx={{ 
@@ -324,11 +314,6 @@ const Register = () => {
             </Box>
           </Paper>
         </Box>
-        <Snackbar open={openSnackbar} autoHideDuration={6000} onClose={handleCloseSnackbar}>
-          <Alert onClose={handleCloseSnackbar} severity="success" sx={{ width: '100%' }}>
-            {snackbarMessage}
-          </Alert>
-        </Snackbar>
       </motion.div>
     </Container>
   );

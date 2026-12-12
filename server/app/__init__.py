@@ -1,112 +1,113 @@
-from flask import Flask, jsonify, redirect
+import json
+import logging
+import sys
+from datetime import datetime
+
+from bson import ObjectId
+from flask import Flask, jsonify
 from flask.json.provider import JSONProvider
 from flask_cors import CORS
-from dotenv import load_dotenv
-import os
+from pymongo.errors import PyMongoError
+from werkzeug.middleware.proxy_fix import ProxyFix
+
+from app.config import settings
+from app.errors import error_response, register_error_handlers
+from app.firebase_admin import init_firebase
 from app.models import init_db
-from .firebase_admin import init_firebase
-from bson import ObjectId
-from datetime import datetime
-from app.config import get_config
+from app.utils import get_allowed_origins
+
+log = logging.getLogger('app')
+
 
 class MongoJSONProvider(JSONProvider):
-    """A JSON provider that can handle MongoDB's ObjectId and datetime."""
+    """JSON that understands ObjectId and datetime."""
+
     def dumps(self, obj, **kwargs):
-        """Serialize data as JSON."""
-        import json
-        return json.dumps(obj, default=self._json_serializer, **kwargs)
+        return json.dumps(obj, default=self._default, **kwargs)
 
     def loads(self, s, **kwargs):
-        """Deserialize data from JSON (required for request.get_json)."""
-        import json
         return json.loads(s, **kwargs)
-    
-    def _json_serializer(self, o):
-        """Custom JSON serializer for MongoDB types."""
+
+    @staticmethod
+    def _default(o):
         if isinstance(o, ObjectId):
             return str(o)
         if isinstance(o, datetime):
             return o.isoformat()
-        raise TypeError(f"Object of type {type(o)} is not JSON serializable")
+        raise TypeError(f'Object of type {type(o).__name__} is not JSON serializable')
 
-load_dotenv()
+
+def configure_logging():
+    root = logging.getLogger()
+    if getattr(root, '_cinemasync_configured', False):
+        return
+    handler = logging.StreamHandler(sys.stdout)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s [%(name)s] %(message)s'))
+    root.handlers = [handler]
+    root.setLevel(settings.LOG_LEVEL)
+    for noisy in ('googleapiclient.discovery_cache', 'urllib3', 'engineio', 'socketio', 'werkzeug'):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    root._cinemasync_configured = True
+
 
 def create_app():
+    configure_logging()
+
+    if settings.IS_PRODUCTION:
+        problems = settings.production_problems()
+        if problems:
+            for p in problems:
+                log.critical('Config error: %s', p)
+            raise RuntimeError('Refusing to start in production with unsafe configuration: ' + '; '.join(problems))
+
     app = Flask(__name__)
-    # Load environment-specific configuration (sets SECRET_KEY, etc.)
-    try:
-        app.config.from_object(get_config())
-    except Exception:
-        # Fallback to a minimal secret for sessions if config missing (dev only)
-        app.config['SECRET_KEY'] = app.config.get('SECRET_KEY') or os.getenv('SECRET_KEY', 'dev-key-for-development-only')
-    
-    # Configure CORS with explicit origins and headers for credentials
-    allowed_origins = [
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ]
-    # Optionally include a frontend URL from environment (e.g., production)
-    frontend_url = os.getenv("FRONTEND_URL")
-    if frontend_url:
-        allowed_origins.append(frontend_url.rstrip("/"))
-
-    CORS(
-        app,
-        resources={r"/*": {"origins": allowed_origins}},
-        supports_credentials=True,
-        allow_headers=["Content-Type", "Authorization"],
-        expose_headers=["Content-Type", "Authorization"],
+    app.config.update(
+        SECRET_KEY=settings.SECRET_KEY,
+        DEBUG=settings.DEBUG,
+        TESTING=settings.TESTING,
+        MAX_CONTENT_LENGTH=1 * 1024 * 1024,  # JSON bodies only; nothing is uploaded
     )
-
-    # Security checks: warn if default JWT secret is used in production
-    if os.getenv("FLASK_ENV") == "production" and os.getenv("JWT_SECRET", "your-secret-key") == "your-secret-key":
-        print("WARNING: JWT_SECRET is using the default value in production. Set a strong JWT_SECRET in environment variables.")
-
-    # Allow both with/without trailing slashes
+    app.json = MongoJSONProvider(app)
     app.url_map.strict_slashes = False
-    
-    # Initialize database connection
+
+    if settings.TRUST_PROXY:
+        # Makes request.remote_addr the real client IP (used by rate limiting).
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=settings.PROXY_HOPS, x_proto=1, x_host=0)
+
+    CORS(app, resources={r'/api/*': {'origins': get_allowed_origins()}},
+         supports_credentials=False, allow_headers=['Content-Type', 'Authorization'])
+
+    register_error_handlers(app)
+
+    @app.errorhandler(PyMongoError)
+    def _db_down(err):
+        log.error('Database error: %s', err)
+        return error_response('Our database is temporarily unavailable. Please try again in a moment.',
+                              503, 'database_unavailable')
+
     init_db()
     init_firebase()
-    
-    # Use a custom JSON provider to handle MongoDB ObjectId and datetime
-    app.json = MongoJSONProvider(app)
-    
-    # Do not force Content-Type globally; Flask sets appropriate mimetypes
-    
-    # Root route for the main application
+
     @app.route('/')
     def index():
-        return jsonify({
-            'success': True,
-            'message': 'CinemaSync Backend is running',
-            'api_endpoint': '/api'
-        })
+        return jsonify({'success': True, 'message': 'CinemaSync backend is running', 'api': '/api'})
 
-    # Health check endpoint for frontend connectivity tests
     @app.route('/health')
-    def health():
-        """Simple health check returning 200 OK"""
-        return jsonify({'success': True, 'message': 'OK'}), 200
-    
-    # Redirect /movies/list to /api/movies/list
-    @app.route('/movies/list')
-    def redirect_movies_list():
-        return redirect('/api/movies/list')
-    
-    # Import and register blueprints
-    from app.routes import api_bp
-    from app.auth_middleware import token_required
-    from app.room_routes import room_bp
+    def liveness():
+        """Liveness only (process is up). /api/health also checks MongoDB."""
+        return jsonify({'success': True, 'message': 'OK'})
+
     from app.auth_routes import auth_bp
     from app.google_oauth_routes import google_bp
+    from app.room_routes import room_bp
+    from app.routes import api_bp
     app.register_blueprint(api_bp)
     app.register_blueprint(room_bp)
     app.register_blueprint(auth_bp)
     app.register_blueprint(google_bp)
-    
-    # Initialize SocketIO
+
     from app.socket_manager import init_socketio
-    socketio = init_socketio(app)
-    
+    init_socketio(app)
+
+    log.info('CinemaSync backend ready (env=%s)', settings.ENV)
     return app

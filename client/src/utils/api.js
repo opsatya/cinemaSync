@@ -1,433 +1,190 @@
-// API service for CinemaSync
+// API client for CinemaSync.
+//
+// Every call goes through request(): it adds auth, applies a timeout, parses
+// JSON safely (an Nginx 502 page is HTML, not JSON), and throws an ApiError
+// whose `message` is safe to show to users and whose `code` lets the UI react
+// (e.g. 'drive_not_connected' -> show "Connect Google Drive").
+
 const API_BASE_URL = (() => {
   const envUrl = import.meta.env.VITE_API_BASE_URL;
-  if (envUrl && typeof envUrl === 'string') return envUrl;
-  if (typeof window !== 'undefined' && window.location && window.location.origin) {
-    // Fallback to same-origin /api to avoid 127.0.0.1 vs localhost mismatch
-    return `${window.location.origin.replace(/\/$/, '')}/api`;
+  if (envUrl && typeof envUrl === 'string') return envUrl.replace(/\/$/, '');
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return `${window.location.origin}/api`;
   }
-  // Final fallback
   return 'http://localhost:5000/api';
 })();
-const DEBUG = import.meta.env.VITE_DEBUG_LOGS === 'true';
 
-// Helper to create authenticated headers
-const getAuthHeaders = (token) => {
-  return {
-    'Content-Type': 'application/json',
-    'Authorization': `Bearer ${token}`,
-  };
+const DEFAULT_TIMEOUT_MS = 15000;
+
+export class ApiError extends Error {
+  constructor(message, { status = 0, code = null } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+const STATUS_MESSAGES = {
+  401: 'Your session has expired. Please sign in again.',
+  403: 'You do not have permission to do that.',
+  404: 'Not found.',
+  413: 'That request is too large.',
+  429: 'Too many requests. Please wait a moment and try again.',
+  500: 'Something went wrong on our side. Please try again.',
+  502: 'The server is not responding right now. Please try again in a minute.',
+  503: 'The service is temporarily unavailable. Please try again in a minute.',
+  504: 'The server took too long to respond. Please try again.',
 };
 
-/**
- * Fetch movies list from Google Drive
- * @param {string} folderId - Optional folder ID to list
- * @param {boolean} recursive - Whether to fetch recursively
- * @param {number} maxDepth m depth for recursive fetching
- * @returns {Promise} - Promise with movies data
- */
-export const fetchMoviesList = async (folderId = null, recursive = false, maxDepth = 2) => {
+// Lets AuthContext react when the backend says the session is no longer valid.
+let onSessionInvalid = null;
+export const setSessionInvalidHandler = (fn) => {
+  onSessionInvalid = fn;
+};
+
+const SESSION_CODES = new Set(['session_expired', 'session_invalid', 'auth_required']);
+
+export async function request(path, { method = 'GET', token, body, timeout = DEFAULT_TIMEOUT_MS, headers = {} } = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  const finalHeaders = { ...headers };
+  if (body !== undefined) finalHeaders['Content-Type'] = 'application/json';
+  if (token) finalHeaders.Authorization = `Bearer ${token}`;
+
+  let response;
   try {
-    let url = `${API_BASE_URL}/movies/list`;
-    const params = new URLSearchParams();
-    
-    if (folderId) {
-      params.append('folder_id', folderId);
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      method,
+      headers: finalHeaders,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError('The server took too long to respond. Please try again.', { code: 'timeout' });
     }
-    
-    if (recursive) {
-      params.append('recursive', 'true');
-      params.append('max_depth', maxDepth.toString());
+    throw new ApiError('Cannot reach the server. Check your internet connection and try again.', { code: 'network_error' });
+  } finally {
+    clearTimeout(timer);
+  }
+
+  let data = null;
+  const text = await response.text();
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null; // HTML error page from a proxy, etc.
     }
-    
-    if (params.toString()) {
-      url += `?${params.toString()}`;
+  }
+
+  if (!response.ok || (data && data.success === false)) {
+    const code = data?.code || null;
+    const message = data?.message || STATUS_MESSAGES[response.status] || `Request failed (${response.status}).`;
+    if (response.status === 401 && token && SESSION_CODES.has(code) && onSessionInvalid) {
+      onSessionInvalid(code);
     }
-    
-    const response = await fetch(url);
-    const data = await response.json();
-    
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to fetch movies list');
-    }
-    
-    return data;
-  } catch (error) {
-    const msg = error?.message || String(error);
-    if (/google drive credentials file not found/i.test(msg)) {
-      // Avoid noisy errors for expected missing Drive creds in dev
-      if (DEBUG) console.warn('Drive not configured (movies list):', msg);
-    } else {
-      if (DEBUG) console.error('Error fetching movies list:', error);
-    }
-    throw error;
+    throw new ApiError(message, { status: response.status, code });
+  }
+  return data || {};
+}
+
+// ---------------------------------------------------------------- auth / health
+
+export const testBackendConnectivity = async () => {
+  try {
+    await request('/health', { timeout: 8000 });
+    return true;
+  } catch (err) {
+    // 503 = API up but DB down: still reachable, the next call will say why.
+    return err instanceof ApiError && err.status === 503;
   }
 };
 
-// Google OAuth helpers (per-user Drive)
-export const getGoogleHealth = async () => {
-  const res = await fetch(`${API_BASE_URL.replace(/\/api$/, '')}/api/google/health`);
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Health check failed');
-  return data;
+/** Exchange a Firebase ID token for the backend session JWT. */
+export const exchangeToken = async (idToken) => {
+  const data = await request('/auth/exchange', { method: 'POST', token: idToken, body: {} });
+  if (!data.token) throw new ApiError('Sign-in failed: the server did not return a session.');
+  return data.token;
 };
 
-export const getGoogleAuthUrl = async (token) => {
-  const res = await fetch(`${API_BASE_URL.replace(/\/api$/, '')}/api/google/auth/url`, {
-    headers: token ? getAuthHeaders(token) : undefined,
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to get Google auth URL');
-  return data.auth_url;
+// ---------------------------------------------------------------- Google Drive
+
+export const getGoogleHealth = () => request('/google/health');
+
+export const getGoogleAuthUrl = async (token, returnTo) => {
+  const qs = returnTo ? `?return_to=${encodeURIComponent(returnTo)}` : '';
+  return (await request(`/google/auth/url${qs}`, { token })).auth_url;
 };
 
-export const getGoogleTokensStatus = async (token) => {
-  const res = await fetch(`${API_BASE_URL.replace(/\/api$/, '')}/api/google/tokens/status`, {
-    headers: getAuthHeaders(token),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to get tokens status');
-  return data.connected;
-};
+export const getGoogleTokensStatus = async (token) =>
+  Boolean((await request('/google/tokens/status', { token, timeout: 10000 })).connected);
 
-// List user's Drive videos (after OAuth connection)
-export const fetchDriveVideos = async (token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/videos/drive`, {
-    headers: getAuthHeaders(token),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to fetch Drive videos');
-  // Expecting data.videos to be an array of { id, name, mimeType, ... }
-  return data.videos || [];
-};
+export const fetchDriveVideos = async (token) =>
+  (await request('/rooms/videos/drive', { token, timeout: 30000 })).videos || [];
 
-// Set selected video for a room
-export const setRoomVideo = async (roomId, payload, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}/video`, {
-    method: 'POST',
-    headers: getAuthHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to set room video');
-  return data.room;
-};
+/** Human message for the ?drive=error&drive_error=<code> the OAuth callback appends. */
+export const driveConnectErrorMessage = (code) => ({
+  access_denied: 'Google Drive access was not granted. Please try again and click "Allow".',
+  drive_permission_missing: 'Please tick the Google Drive permission on the consent screen so CinemaSync can read your videos.',
+  state_invalid: 'The Google sign-in link expired. Please click "Connect Google Drive" again.',
+  token_exchange_failed: 'Google sign-in failed. Please try connecting again.',
+  token_storage_failed: 'We could not save your Google Drive connection. Please try again.',
+  not_configured: 'Google Drive is not configured on the server. Please contact the administrator.',
+}[code] || 'Connecting Google Drive failed. Please try again.');
 
-// Playlist (host only): add/remove/jump-to a queued video
-export const addPlaylistItem = async (roomId, payload, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}/playlist`, {
-    method: 'POST',
-    headers: getAuthHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to add playlist item');
-  return data.playlist;
-};
+// ---------------------------------------------------------------- rooms
 
-export const removePlaylistItem = async (roomId, itemId, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}/playlist/${itemId}`, {
-    method: 'DELETE',
-    headers: getAuthHeaders(token),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to remove playlist item');
-  return data.playlist;
-};
+export const fetchMyRooms = async (token) => (await request('/rooms/my-rooms', { token })).rooms || [];
 
-export const playPlaylistItem = async (roomId, itemId, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}/playlist/${itemId}/play`, {
-    method: 'POST',
-    headers: getAuthHeaders(token),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to play playlist item');
-  return data.room;
-};
+export const createRoom = async (roomData, token) =>
+  (await request('/rooms/', { method: 'POST', token, body: roomData })).room;
 
-// Update room (host only). Supports partial updates like { name, description, is_private, password, enable_chat, enable_reactions }
-export const updateRoom = async (roomId, payload, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}`, {
-    method: 'PATCH',
-    headers: getAuthHeaders(token),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to update room');
-  return data.room;
-};
+export const getRoomDetails = async (roomId, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}`, { token })).room;
 
-// Delete/deactivate room (host only)
+export const updateRoom = async (roomId, payload, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}`, { method: 'PATCH', token, body: payload })).room;
+
 export const deleteRoom = async (roomId, token) => {
-  const res = await fetch(`${API_BASE_URL}/rooms/${roomId}`, {
-    method: 'DELETE',
-    headers: getAuthHeaders(token),
-  });
-  const data = await res.json();
-  if (!data.success) throw new Error(data.message || 'Failed to delete room');
+  await request(`/rooms/${encodeURIComponent(roomId)}`, { method: 'DELETE', token });
   return true;
 };
 
+export const setRoomVideo = async (roomId, payload, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}/video`, { method: 'POST', token, body: payload, timeout: 20000 })).room;
+
+export const addPlaylistItem = async (roomId, payload, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}/playlist`, { method: 'POST', token, body: payload })).playlist;
+
+export const removePlaylistItem = async (roomId, itemId, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}/playlist/${encodeURIComponent(itemId)}`, { method: 'DELETE', token })).playlist;
+
+export const playPlaylistItem = async (roomId, itemId, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}/playlist/${encodeURIComponent(itemId)}/play`, { method: 'POST', token, timeout: 20000 })).room;
+
+// ---------------------------------------------------------------- streaming
+
+export const getStreamToken = async (roomId, token) =>
+  (await request(`/rooms/${encodeURIComponent(roomId)}/stream-token`, { token })).token;
+
+/** URL for <video src>. `v` makes the URL change when the host switches videos. */
+export const getRoomStreamUrl = (roomId, streamToken, videoId) =>
+  `${API_BASE_URL}/rooms/${encodeURIComponent(roomId)}/stream?t=${encodeURIComponent(streamToken)}&v=${encodeURIComponent(videoId)}`;
+
 /**
- * Get streaming link for a movie
- * @param {string} fileId - Google Drive file ID
- * @returns {Promise} - Promise with streaming URL
+ * <video> only reports "error", never why. Ask the stream URL for 2 bytes to
+ * learn the real reason (expired link, host's Drive disconnected, file deleted…).
+ * Returns null when the stream itself is fine (so the problem is the file format).
  */
-export const getStreamLink = async (fileId) => {
+export const probeStreamError = async (url) => {
   try {
-    const response = await fetch(`${API_BASE_URL}/movies/stream/${fileId}`);
-    const data = await response.json();
-    
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to get streaming link');
-    }
-    
-    return data.stream_url;
-  } catch (error) {
-    console.error('Error getting stream link:', error);
-    throw error;
+    const res = await fetch(url, { headers: { Range: 'bytes=0-1' } });
+    if (res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return { status: res.status, code: data?.code || null, message: data?.message || STATUS_MESSAGES[res.status] || 'The video could not be loaded.' };
+  } catch {
+    return { status: 0, code: 'network_error', message: 'Cannot reach the server to load the video. Check your connection.' };
   }
-};
-
-/**
- * Get movie metadata
- * @param {string} fileId - Google Drive file ID
- * @returns {Promise} - Promise with movie metadata
- */
-export const getMovieMetadata = async (fileId) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/movies/metadata/${fileId}`);
-    const data = await response.json();
-    
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to get movie metadata');
-    }
-    
-    return data.metadata;
-  } catch (error) {
-    if (DEBUG) console.error('Error getting movie metadata:', error);
-    throw error;
-  }
-};
-
-/**
- * Search for movies by name
- * @param {string} query - Search query
- * @param {number} limit - Maximum number of results
- * @returns {Promise} - Promise with search results
- */
-export const searchMovies = async (query, limit = 20) => {
-  try {
-    const params = new URLSearchParams({
-      q: query,
-      limit: limit.toString()
-    });
-    
-    const response = await fetch(`${API_BASE_URL}/movies/search?${params.toString()}`);
-    const data = await response.json();
-    
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to search movies');
-    }
-    
-    return data.results;
-  } catch (error) {
-    if (DEBUG) console.error('Error searching movies:', error);
-    throw error;
-  }
-};
-
-/**
- * Get recently accessed movies
- * @param {number} limit - Maximum number of results
- * @returns {Promise} - Promise with recent movies
- */
-export const getRecentMovies = async (limit = 20) => {
-  try {
-    const params = new URLSearchParams({
-      limit: limit.toString()
-    });
-    
-    const response = await fetch(`${API_BASE_URL}/movies/recent?${params.toString()}`);
-    const data = await response.json();
-    
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to get recent movies');
-    }
-    
-    return data.movies;
-  } catch (error) {
-    const msg = error?.message || String(error);
-    if (/google drive credentials file not found/i.test(msg)) {
-      if (DEBUG) console.warn('Drive not configured (recent movies):', msg);
-    } else {
-      if (DEBUG) console.error('Error getting recent movies:', error);
-    }
-    throw error;
-  }
-};
-
-/**
- * Direct streaming URL (for use in video player)
- * @param {string} fileId - Google Drive file ID
- * @returns {string} - Direct streaming URL
- */
-export const getDirectStreamUrl = (fileId) => {
-  return `${API_BASE_URL}/stream/${fileId}`;
-};
-
-/**
- * User-owned Google Drive streaming URL.
- * Uses per-user OAuth by passing owner=user and the user's id in query.
- * Note: This avoids needing Authorization headers on video tag requests.
- * @param {string} fileId
- * @param {string} userId
- * @returns {string}
- */
-export const getUserDriveStreamUrl = (fileId, userId) => {
-  const uid = encodeURIComponent(userId || '');
-  return `${API_BASE_URL}/stream/${fileId}?owner=user&user_id=${uid}`;
-};
-
-/**
- * Test network connectivity to the backend
- * @returns {Promise<boolean>} - Whether the backend is reachable
- */
-export const testBackendConnectivity = async () => {
-  try {
-    const response = await fetch(`${API_BASE_URL.replace('/api', '')}/health`, {
-      method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-    });
-    
-    return response.ok;
-  } catch (error) {
-    if (DEBUG) console.error('Backend connectivity test failed:', error);
-    return false;
-  }
-};
-
-/**
- * Exchange a user identity for a backend JWT.
- * @param {object} identity - User identity object { user_id, name, email }
- * @param {string} idToken - Firebase ID token
- * @returns {Promise<string>} - The backend JWT.
- */
-export const exchangeToken = async (identity, idToken) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/auth/exchange`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${idToken}`,
-      },
-      body: JSON.stringify(identity),
-    });
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`Failed to exchange token: ${response.status} ${response.statusText} - ${errorBody}`);
-    }
-
-    const data = await response.json();
-
-    if (!data.token) {
-      throw new Error(data.message || 'Backend did not return a token');
-    }
-
-    return data.token;
-  } catch (error) {
-    if (DEBUG) console.error('Error exchanging token:', error);
-    throw error;
-  }
-};
-
-
-/**
- * Fetch rooms the current user is a part of.
- * @param {string} token - The user's backend JWT
- * @returns {Promise<Array>}
- */
-export const fetchMyRooms = async (token) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/rooms/my-rooms`, {
-      headers: getAuthHeaders(token),
-    });
-    const data = await response.json();
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to fetch rooms');
-    }
-    return data.rooms;
-  } catch (error) {
-    if (DEBUG) console.error('Error fetching my rooms:', error);
-    throw error;
-  }
-};
-
-/**
- * Create a new room
- * @param {object} roomData - The data for the new room
- * @param {string} token - The user's backend JWT
- * @returns {Promise<object>}
- */
-export const createRoom = async (roomData, token) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/rooms/`, {
-      method: 'POST',
-      headers: getAuthHeaders(token),
-      body: JSON.stringify(roomData),
-    });
-    const data = await response.json();
-    if (!data.success) {
-      throw new Error(data.message || 'Failed to create room');
-    }
-    return data.room;
-  } catch (error) {
-    if (DEBUG) console.error('Error creating room:', error);
-    throw error;
-  }
-};
-
-/**
- * Get details for a specific room
- * @param {string} roomId
- * @returns {Promise<object>}
- */
-export const getRoomDetails = async (roomId) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/rooms/${roomId}`);
-    const data = await response.json();
-    if (!data.success) {
-      throw new Error(data.message || 'Room not found');
-    }
-    return data.room;
-  } catch (error) {
-    if (DEBUG) console.error('Error getting room details:', error);
-    throw error;
-  }
-};
-
-export default {
-  fetchMoviesList,
-  getStreamLink,
-  getMovieMetadata,
-  searchMovies,
-  getRecentMovies,
-  getDirectStreamUrl,
-  getUserDriveStreamUrl,
-  exchangeToken,
-  fetchMyRooms,
-  createRoom,
-  getRoomDetails,
-  getGoogleAuthUrl,
-  getGoogleTokensStatus,
-  fetchDriveVideos,
-  setRoomVideo,
-  addPlaylistItem,
-  removePlaylistItem,
-  playPlaylistItem,
-  updateRoom,
-  deleteRoom,
 };

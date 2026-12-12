@@ -22,3 +22,9 @@ Thumbs.db
 #credentials
 server/credentials/
 *service-account*.json
+
+
+server/.env.docker
+client/.env
+client/.env.*
+!client/.env.example

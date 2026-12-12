@@ -111,7 +111,9 @@ const MyRooms = () => {
   useEffect(() => {
     try {
       localStorage.setItem('favoriteRooms', JSON.stringify(favoriteRooms));
-    } catch {}
+    } catch {
+      /* storage full or disabled — favourites just won't persist */
+    }
   }, [favoriteRooms]);
 
   const handleTabChange = (event, newValue) => {
@@ -154,10 +156,6 @@ const MyRooms = () => {
       allowChat: room.enable_chat ?? true,
       allowReactions: room.enable_reactions ?? true,
     });
-  };
-
-  const handleEditChange = (field, value) => {
-    setEditForm((prev) => ({ ...prev, [field]: value }));
   };
 
   const handleSaveEdit = async () => {

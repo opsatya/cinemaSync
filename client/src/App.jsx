@@ -35,8 +35,9 @@ const ProtectedRoute = ({ children }) => {
     );
   }
   
-  // More lenient check - allow if either Firebase user OR backend token exists
-  if (!currentUser && !backendToken) {
+  // Signed in = Firebase identity AND a backend session. Either alone means
+  // every API call would fail, so treat it as signed out.
+  if (!currentUser || !backendToken) {
     const from = window.location.pathname + window.location.search;
     return <Navigate to={`/login?redirect=${encodeURIComponent(from)}`} replace />;
   }
@@ -64,7 +65,7 @@ const PublicRoute = ({ children }) => {
   }
   
   // If already authenticated, redirect to home instead of showing login/register
-  if (currentUser || backendToken) {
+  if (currentUser && backendToken) {
     return <Navigate to="/" replace />;
   }
   
@@ -130,7 +131,7 @@ function AppContent() {
         <Route 
           path="*" 
           element={
-            (currentUser || backendToken) 
+            (currentUser && backendToken) 
               ? <Navigate to="/" replace /> 
               : <Navigate to="/login" replace />
           } 

@@ -1,79 +1,69 @@
-import time
+from datetime import datetime, timedelta
 
-from app.drive_service import DriveService
+import pytest
 
-
-class FakeExec:
-    def __init__(self, files):
-        self._files = files
-
-    def execute(self):
-        return {'files': self._files}
+import app.drive_service as drive_module
+from app.drive_service import DriveNotConnected, DriveService, is_video_file
 
 
-class FakeFilesResource:
-    def __init__(self, tree):
-        self.tree = tree
-
-    def list(self, q, fields, pageSize):
-        folder_id = q.split("'")[1]
-        return FakeExec(self.tree.get(folder_id, []))
+def test_is_video_file_uses_mime_then_extension():
+    assert is_video_file('video/mp4', 'a.bin')
+    assert is_video_file('application/octet-stream', 'movie.MKV')
+    assert not is_video_file('image/png', 'photo.png')
 
 
-class FakeDriveApi:
-    def __init__(self, tree):
-        self._files = FakeFilesResource(tree)
+def test_user_credentials_raises_when_not_connected(monkeypatch):
+    from app.models import UserToken
+    monkeypatch.setattr(UserToken, 'get_tokens', lambda user_id, provider: None)
+    with pytest.raises(DriveNotConnected):
+        DriveService().user_credentials('user-1')
 
-    def files(self):
-        return self._files
 
+def test_user_credentials_parses_expiry_refreshes_and_caches(monkeypatch):
+    from app.models import UserToken
 
-def _make_drive_service(monkeypatch, tree):
+    expired_iso = (datetime.utcnow() - timedelta(hours=1)).isoformat() + 'Z'
+    lookups = []
+
+    def fake_get_tokens(user_id, provider):
+        lookups.append(user_id)
+        return {'access_token': 'old-access', 'refresh_token': 'refresh-123', 'expiry': expired_iso}
+
+    monkeypatch.setattr(UserToken, 'get_tokens', fake_get_tokens)
+    saved_calls = []
+    monkeypatch.setattr(UserToken, 'save_tokens',
+                        lambda user_id, provider, data: saved_calls.append(data) or True)
+
+    def fake_refresh(self, request):
+        self.token = 'new-access'
+        self.expiry = datetime.utcnow() + timedelta(hours=1)
+
+    monkeypatch.setattr(drive_module.Credentials, 'refresh', fake_refresh)
+
     ds = DriveService()
-    monkeypatch.setattr(ds, '_service', FakeDriveApi(tree))
-    monkeypatch.setattr(ds, '_token_expiry', time.time() + 3600)
-    return ds
+    creds = ds.user_credentials('user-1')
+    assert creds.token == 'new-access'
+    assert saved_calls[0]['access_token'] == 'new-access'
+
+    # Second call (e.g. the next video Range request) reuses cached creds.
+    assert ds.user_credentials('user-1') is creds
+    assert lookups == ['user-1']
 
 
-# root -> sub1 -> sub2 -> deep.mp4 : a video only visible at max_depth >= 3
-TREE = {
-    'root': [{'id': 'F1', 'name': 'sub1', 'mimeType': 'application/vnd.google-apps.folder'}],
-    'F1': [{'id': 'F2', 'name': 'sub2', 'mimeType': 'application/vnd.google-apps.folder'}],
-    'F2': [{'id': 'V1', 'name': 'deep.mp4', 'mimeType': 'video/mp4', 'size': '10'}],
-}
+def test_revoked_refresh_token_invalidates_stored_tokens(monkeypatch):
+    from google.auth.exceptions import RefreshError
+    from app.models import UserToken
 
+    monkeypatch.setattr(UserToken, 'get_tokens', lambda user_id, provider: {
+        'access_token': None, 'refresh_token': 'revoked', 'expiry': None})
+    invalidated = []
+    monkeypatch.setattr(UserToken, 'invalidate_tokens',
+                        lambda user_id, provider, reason=None: invalidated.append(reason) or True)
 
-def test_list_movies_cache_key_includes_max_depth(monkeypatch, mongo_db):
-    ds = _make_drive_service(monkeypatch, TREE)
+    def boom(self, request):
+        raise RefreshError('invalid_grant: Token has been expired or revoked.')
 
-    shallow = ds.list_movies(None, recursive=True, max_depth=1)
-    deep = ds.list_movies(None, recursive=True, max_depth=3)
-
-    shallow_names = {item['name'] for item in shallow}
-    deep_names = {item['name'] for item in deep}
-
-    assert 'deep.mp4' not in shallow_names
-    assert 'deep.mp4' in deep_names
-
-
-def test_list_movies_does_not_double_fetch_each_subfolder(monkeypatch, mongo_db):
-    """Each folder (root, F1, F2) should be queried from Drive exactly once,
-    not once non-recursively (for item_count) and again recursively."""
-    ds = _make_drive_service(monkeypatch, TREE)
-    fake_files = ds._service.files()
-    call_count = {'n': 0}
-    original_list = fake_files.list
-
-    def counting_list(*args, **kwargs):
-        call_count['n'] += 1
-        return original_list(*args, **kwargs)
-
-    fake_files.list = counting_list
-
-    results = ds.list_movies(None, recursive=True, max_depth=3)
-
-    assert call_count['n'] == 3  # one .list() call per folder in the tree: root, F1, F2
-
-    sub1 = next(item for item in results if item['name'] == 'sub1')
-    assert sub1['item_count'] == 1  # only its direct child (sub2), not the nested video
-    assert sub1['has_videos'] is False
+    monkeypatch.setattr(drive_module.Credentials, 'refresh', boom)
+    with pytest.raises(RefreshError):
+        DriveService().user_credentials('user-1')
+    assert invalidated == ['invalid_grant']

@@ -10,6 +10,21 @@ import pytest
 
 import app as app_package
 import app.models as models_module
+from app.config import reload_settings
+from app.utils import reset_rate_limits
+
+
+@pytest.fixture(autouse=True)
+def _isolate_global_state():
+    """Rate limiters, cached Drive creds and socket connection tracking are
+    process-wide; reset them so tests can't affect each other."""
+    from app.drive_service import drive_service
+    from app import socket_manager
+    reset_rate_limits()
+    drive_service._creds.clear()
+    socket_manager._connections.clear()
+    yield
+    reload_settings()
 
 
 @pytest.fixture

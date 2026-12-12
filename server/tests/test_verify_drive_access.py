@@ -2,15 +2,15 @@ from app.room_routes import _verify_drive_access
 
 
 class _FakeFilesOk:
-    def get(self, fileId, fields=None):
+    def get(self, fileId, fields=None, **kwargs):
         class _Exec:
             def execute(self_inner):
-                return {'id': fileId}
+                return {'id': fileId, 'name': 'f', 'mimeType': 'video/mp4'}
         return _Exec()
 
 
 class _FakeFilesFail:
-    def get(self, fileId, fields=None):
+    def get(self, fileId, fields=None, **kwargs):
         class _Exec:
             def execute(self_inner):
                 raise Exception('not found')

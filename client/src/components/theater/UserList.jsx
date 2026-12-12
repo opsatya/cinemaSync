@@ -1,11 +1,10 @@
 import { Box, List, ListItem, ListItemAvatar, ListItemText, Avatar, Typography, Chip, useTheme } from '@mui/material';
 import { motion } from 'framer-motion';
 
-// Participants only ever carry {user_id, is_host, joined_at} — there is no
-// display name/avatar/online-status data from the backend. Degrade
-// gracefully instead of rendering undefined fields.
-const displayName = (userId, currentUserId) =>
-  userId === currentUserId ? 'You' : `User ${String(userId).slice(0, 6)}`;
+// Participants carry {user_id, name, is_host, joined_at}; name can be missing
+// for rooms created before names were stored.
+const displayName = (user, currentUserId) =>
+  user.user_id === currentUserId ? 'You' : (user.name || `Guest ${String(user.user_id).slice(0, 4)}`);
 
 const UserList = ({ users, currentUserId }) => {
   const theme = useTheme();
@@ -13,7 +12,7 @@ const UserList = ({ users, currentUserId }) => {
   return (
     <List sx={{ width: '100%', bgcolor: 'transparent' }}>
       {users.map((user, index) => {
-        const name = displayName(user.user_id, currentUserId);
+        const name = displayName(user, currentUserId);
         return (
           <motion.div
             key={user.user_id}

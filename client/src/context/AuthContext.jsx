@@ -14,6 +14,7 @@ export const AuthProvider = ({ children }) => {
     backendToken,
     loading,
     error,
+    clearError,
     register,
     login,
     loginWithGoogle,
@@ -30,7 +31,8 @@ export const AuthProvider = ({ children }) => {
     logout,
     refreshBackendToken,
     loading,
-    error
+    error,
+    clearError,
   };
 
   return (

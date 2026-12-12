@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import {
   Box,
   List,
@@ -21,7 +20,6 @@ const itemLabel = (item) => {
 
 const PlaylistPanel = ({ playlist, isHost, onAdd, onPlay, onRemove }) => {
   const theme = useTheme();
-  const [hoveredItem, setHoveredItem] = useState(null);
 
   return (
     <Box sx={{ width: '100%' }}>
@@ -53,8 +51,6 @@ const PlaylistPanel = ({ playlist, isHost, onAdd, onPlay, onRemove }) => {
                   borderColor: theme.palette.primary.main,
                 },
               }}
-              onMouseEnter={() => setHoveredItem(item.item_id)}
-              onMouseLeave={() => setHoveredItem(null)}
             >
               <ListItem
                 secondaryAction={

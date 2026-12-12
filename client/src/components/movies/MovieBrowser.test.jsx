@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import userEvent from '@testing-library/user-event'
 import MovieBrowser from './MovieBrowser'
 
 vi.mock('../../context/AuthContext', () => ({
@@ -8,52 +8,75 @@ vi.mock('../../context/AuthContext', () => ({
 }))
 
 vi.mock('../../utils/api', () => ({
-  fetchMoviesList: vi.fn(),
-  searchMovies: vi.fn(),
-  getRecentMovies: vi.fn(),
-  getStreamLink: vi.fn(),
   getGoogleHealth: vi.fn(),
   getGoogleTokensStatus: vi.fn(),
   getGoogleAuthUrl: vi.fn(),
   fetchDriveVideos: vi.fn(),
 }))
 
-import {
-  getGoogleHealth,
-  getGoogleTokensStatus,
-  fetchDriveVideos,
-  getRecentMovies,
-} from '../../utils/api'
+import { getGoogleHealth, getGoogleTokensStatus, fetchDriveVideos } from '../../utils/api'
+
+const VIDEOS = [
+  { id: 'D1', name: 'Inception.mp4', mimeType: 'video/mp4', size: '1000000000' },
+  { id: 'D2', name: 'Interstellar.mkv', mimeType: 'video/x-matroska', size: '2000000000' },
+]
 
 beforeEach(() => {
+  vi.clearAllMocks()
   getGoogleHealth.mockResolvedValue({ env_ok: true })
   getGoogleTokensStatus.mockResolvedValue(true)
-  fetchDriveVideos.mockResolvedValue([
-    { id: 'D1', name: 'Inception', mimeType: 'video/mp4', size: '1000' },
-  ])
-  getRecentMovies.mockResolvedValue([])
+  fetchDriveVideos.mockResolvedValue(VIDEOS)
 })
 
-describe('MovieBrowser mode-aware action', () => {
-  it('labels the per-movie action "Play in theater" when changing the current movie', async () => {
-    render(
-      <MemoryRouter>
-        <MovieBrowser onSelectMovie={() => {}} roomId="ROOM1" mode="change" />
-      </MemoryRouter>
-    )
+describe('MovieBrowser', () => {
+  it('lists Drive videos and selects one to play', async () => {
+    const onSelect = vi.fn()
+    render(<MovieBrowser onSelectMovie={onSelect} mode="change" />)
 
-    expect(await screen.findByText('Inception')).toBeInTheDocument()
-    expect(screen.getByLabelText('Play in theater')).toBeInTheDocument()
+    await userEvent.click(await screen.findByRole('button', { name: 'Play Inception.mp4' }))
+    expect(onSelect).toHaveBeenCalledWith(VIDEOS[0])
+    expect(screen.getByText(/may not play in all browsers/i)).toBeInTheDocument()
   })
 
-  it('labels the per-movie action "Add to Playlist" when queuing a video', async () => {
-    render(
-      <MemoryRouter>
-        <MovieBrowser onSelectMovie={() => {}} roomId="ROOM1" mode="addToPlaylist" />
-      </MemoryRouter>
-    )
+  it('uses "Add … to playlist" labels when queuing', async () => {
+    render(<MovieBrowser onSelectMovie={() => {}} mode="addToPlaylist" />)
+    expect(await screen.findByRole('button', { name: 'Add Inception.mp4 to playlist' })).toBeInTheDocument()
+  })
 
-    expect(await screen.findByText('Inception')).toBeInTheDocument()
-    expect(screen.getByLabelText('Add to Playlist')).toBeInTheDocument()
+  it('filters by search text', async () => {
+    render(<MovieBrowser onSelectMovie={() => {}} />)
+    await screen.findByText('Inception.mp4')
+    await userEvent.type(screen.getByLabelText('Search your videos'), 'inter')
+    expect(screen.queryByText('Inception.mp4')).not.toBeInTheDocument()
+    expect(screen.getByText('Interstellar.mkv')).toBeInTheDocument()
+  })
+
+  it('asks to connect Google Drive when not connected', async () => {
+    getGoogleTokensStatus.mockResolvedValue(false)
+    render(<MovieBrowser onSelectMovie={() => {}} />)
+    expect(await screen.findByRole('button', { name: 'Connect Google Drive' })).toBeInTheDocument()
+    expect(fetchDriveVideos).not.toHaveBeenCalled()
+  })
+
+  it('shows reconnect message when the Drive token expired', async () => {
+    const err = Object.assign(new Error('Your Google Drive connection has expired. Please reconnect Google Drive.'), { code: 'drive_reauth_required' })
+    fetchDriveVideos.mockRejectedValue(err)
+    render(<MovieBrowser onSelectMovie={() => {}} />)
+    expect(await screen.findByText(/connection has expired/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Connect Google Drive' })).toBeInTheDocument()
+  })
+
+  it('shows server errors with a retry button', async () => {
+    getGoogleTokensStatus.mockRejectedValueOnce(new Error('The service is temporarily unavailable.'))
+    render(<MovieBrowser onSelectMovie={() => {}} />)
+    expect(await screen.findByText('The service is temporarily unavailable.')).toBeInTheDocument()
+    await userEvent.click(screen.getByRole('button', { name: /retry/i }))
+    expect(await screen.findByText('Inception.mp4')).toBeInTheDocument()
+  })
+
+  it('explains an empty Drive', async () => {
+    fetchDriveVideos.mockResolvedValue([])
+    render(<MovieBrowser onSelectMovie={() => {}} />)
+    expect(await screen.findByText(/no videos found in your google drive/i)).toBeInTheDocument()
   })
 })
